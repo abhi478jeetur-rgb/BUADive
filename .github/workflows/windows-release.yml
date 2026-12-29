@@ -24,13 +24,14 @@ jobs:
           if ($pack -ne '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53') { throw "TinyASR pack SHA mismatch: $pack" }
           $vad = (Get-FileHash "$dir/silero_vad.onnx.gz" -Algorithm SHA256).Hash.ToLower()
           if ($vad -ne '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13') { throw "TinyASR VAD SHA mismatch: $vad" }
-          git clone https://github.com/dkaraush/tinyasr.git tinyasr-src
-          git -C tinyasr-src checkout 39021c5372df3d311c9968583c60331e03ab097b
-          Push-Location tinyasr-src
+          $src = Join-Path $env:RUNNER_TEMP 'tinyasr-src'
+          git clone https://github.com/dkaraush/tinyasr.git $src
+          git -C $src checkout 39021c5372df3d311c9968583c60331e03ab097b
+          Push-Location $src
           cargo rustc --release --lib --crate-type cdylib --features c-api
           if ($LASTEXITCODE -ne 0) { throw 'TinyASR library build failed' }
           Pop-Location
-          $dll = Get-ChildItem tinyasr-src/target/release -Filter *.dll | Select-Object -First 1
+          $dll = Get-ChildItem "$src/target/release" -Filter *.dll | Select-Object -First 1
           if (-not $dll) { throw 'tinyasr.dll not produced' }
           Copy-Item $dll.FullName "$dir/tinyasr.dll"
           "BUADIVE_TINYASR_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
