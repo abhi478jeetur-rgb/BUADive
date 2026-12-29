@@ -64,7 +64,10 @@ impl SttEngine {
 
     pub(crate) fn decoded_through_pause(&self) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
             Self::Local(e) => e.decoded_through_pause(),
+            #[cfg(not(target_os = "linux"))]
+            Self::Local(_) => false,
             _ => false,
         }
     }
