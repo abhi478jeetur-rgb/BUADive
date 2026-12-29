@@ -4879,6 +4879,8 @@ mod tests {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
+        // Downloadable local models live under the Local backend now.
+        state.cfg_snapshot.voice.stt_backend = SttBackend::Local;
         let mut rt = preview_runtime(state, (1140., 720.), 1.);
         rt.frame(0.);
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
@@ -4959,7 +4961,7 @@ mod tests {
 
     #[test]
     fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
-        assert_eq!(APP_SHORT_VERSION, "v5.0");
+        assert_eq!(APP_SHORT_VERSION, "v5.1");
         assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
         let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
         rt.frame(0.);
