@@ -843,7 +843,7 @@ impl TranscribeEngine {
     /// A cadence partial may lag the user's last word. Only a decode that
     /// includes the speech tail is suitable for a shorter endpoint.
     #[cfg(target_os = "linux")]
-    pub(crate) fn decoded_through_pause(&self) -> bool {
+    pub fn decoded_through_pause(&self) -> bool {
         let w = &self.moonshine_window;
         self.model_family == SttModelFamily::CohereTranscribe2
             && (w.has_decoded_tail(self.model_family)
