@@ -273,3 +273,21 @@ The following Windows 11 measurements predate 0.2.0 and used Antigravity with Ge
 ### Urdu speech recognition
 
 Select **Settings → Voice → Urdu (PK)** and install the model. The multilingual Whisper Small Q5 download is about 185 MiB, plus the speech runtime on a first install. It transcribes locally with the Urdu language tag so speech can appear in Urdu script, for example “آپ کا کیا حال ہے”. Recognition quality and latency depend on the recording and hardware.
+
+## Speech recognition without a model download (fork change)
+
+This fork adds two speech-to-text setups that need no local model download,
+chosen in **Settings → Speech recognition**:
+
+1. **Telegram TinyASR (built in, default).** The English TinyASR pack and
+   its library ship inside the Windows build, so voice works right after
+   install. Another language pack (for example Hindi, `hi-mr-ur`, with
+   `stt_language` set to `hi` in the config) is fetched once,
+   automatically, on first use. TinyASR is GPL-3.0-or-later; see
+   https://github.com/dkaraush/tinyasr and TelegramMessenger/TinyASR.
+2. **Speech API key.** Paste your own Groq Whisper or Deepgram key in
+   Settings. Each utterance is sent to that provider; nothing is
+   downloaded and no speech model runs on this computer. The key is
+   stored only in the local config file and is never logged.
+
+The older downloadable local models remain available as the third option.

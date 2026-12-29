@@ -1,5 +1,5 @@
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::stt::SttEngine;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
@@ -265,14 +265,14 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<SttEngine> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load_for_voice(cfg) {
+        match SttEngine::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
-                tracing::info!("Local STT ready: {}", label);
+                let label = format!("{} ({})", eng.model_label(), eng.version());
+                tracing::info!("Speech recognition ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
                 st.ready = true;
@@ -283,12 +283,12 @@ fn run_with_config(
                 engine = Some(eng);
             }
             Err(e) => {
-                tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
+                tracing::warn!("Speech recognition unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
                 st.unloaded_idle = false;
                 st.reloading = false;
-                st.backend_label = "Text mode (local speech model unavailable)".into();
+                st.backend_label = "Text mode (speech recognition unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
@@ -333,9 +333,9 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load_for_voice(cfg) {
+                match SttEngine::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = format!("{} ({})", eng.model_label(), eng.version());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -665,7 +665,7 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut SttEngine,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,

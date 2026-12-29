@@ -7,12 +7,33 @@ permissions:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Fetch pinned Telegram TinyASR pack and build its library
+        shell: pwsh
+        run: |
+          $dir = Join-Path $PWD 'tinyasr-bundle'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          $base = 'https://huggingface.co/TelegramMessenger/TinyASR/resolve/7a22af6ecb5b28aab96afb92be6b528b079a4d7d/models'
+          Invoke-WebRequest "$base/en-ru-uk.tzf.gz" -OutFile "$dir/en-ru-uk.tzf.gz"
+          Invoke-WebRequest "$base/silero_vad.onnx.gz" -OutFile "$dir/silero_vad.onnx.gz"
+          $pack = (Get-FileHash "$dir/en-ru-uk.tzf.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($pack -ne '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53') { throw "TinyASR pack SHA mismatch: $pack" }
+          $vad = (Get-FileHash "$dir/silero_vad.onnx.gz" -Algorithm SHA256).Hash.ToLower()
+          if ($vad -ne '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13') { throw "TinyASR VAD SHA mismatch: $vad" }
+          git clone https://github.com/dkaraush/tinyasr.git tinyasr-src
+          git -C tinyasr-src checkout 39021c5372df3d311c9968583c60331e03ab097b
+          Push-Location tinyasr-src
+          cargo rustc --release --lib --crate-type cdylib --features c-api
+          if ($LASTEXITCODE -ne 0) { throw 'TinyASR library build failed' }
+          Pop-Location
+          $dll = Get-ChildItem tinyasr-src/target/release -Filter *.dll | Select-Object -First 1
+          if (-not $dll) { throw 'tinyasr.dll not produced' }
+          Copy-Item $dll.FullName "$dir/tinyasr.dll"
+          "BUADIVE_TINYASR_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Test workspace
         run: cargo test --locked --workspace
       - name: Build and smoke-test the Windows setup executable

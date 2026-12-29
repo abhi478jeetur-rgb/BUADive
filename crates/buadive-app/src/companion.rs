@@ -5,7 +5,8 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SttApiProvider,
+    SttBackend,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
@@ -205,6 +206,7 @@ pub struct CompanionState {
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
     freebuff_key_edit: TextEdit,
+    stt_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -284,6 +286,7 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            stt_key_edit: TextEdit::new(&cfg.voice.stt_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -429,6 +432,7 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             freebuff_key_edit: TextEdit::new(""),
+            stt_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -789,6 +793,31 @@ impl CompanionState {
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model("active");
+        }
+    }
+
+    /// Switch the speech-to-text engine: built-in TinyASR, an API key, or
+    /// the older downloadable local model. No download for the first two.
+    fn choose_stt_backend(&mut self, backend: SttBackend) {
+        self.cfg_snapshot.voice.stt_backend = backend;
+        self.cfg_snapshot.voice.enabled = true;
+        self.setup_error = None;
+        self.commit_config(true);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = format!("Loading {}…", backend.label());
+        }
+        self.toast = Some(format!("{} active", backend.label()));
+    }
+
+    fn choose_stt_provider(&mut self, provider: SttApiProvider) {
+        self.cfg_snapshot.voice.stt_api_provider = provider;
+        self.commit_config(true);
+        if self.cfg_snapshot.voice.stt_backend == SttBackend::ApiKey {
+            if let Some(d) = &self.deps {
+                d.voice.reload(self.cfg_snapshot.voice.clone());
+            }
         }
     }
 
@@ -1187,6 +1216,7 @@ impl CompanionState {
         api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.stt_api_key = self.stt_key_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
@@ -1410,11 +1440,11 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
         1 => {
             center = center.child(crate::art::light(content_width.min(470.), 1.))
                 .child(heading("Set up voice input"))
-                .child(note("Choose a language for local transcription. You can also continue with text."))
+                .child(note("Telegram TinyASR is built in, so voice works with no model download. You can also use a speech API key, or continue with text."))
                 .child(note("Your chosen model receives commands and screen context."))
                 .child(el().h(6.))
                 .child(
-                    speech_options(s, k, "welcome-speech-model", small),
+                    stt_backend_options(s, k),
                 )
                 .child(el().h(6.))
                 .child(voice_setup(s, k))
@@ -2353,8 +2383,55 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
         .key(format!("{prefix}-{}", p.id))
 }
 
+fn stt_backend_options(s: &CompanionState, k: &Kit) -> El {
+    let mut choices = row().key("stt-backend").w_full().flex_wrap().gap(6.);
+    for backend in [SttBackend::TinyAsr, SttBackend::ApiKey, SttBackend::Local] {
+        let skin = if backend == s.cfg_snapshot.voice.stt_backend { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        choices = choices.child(Button::new(backend.label())
+            .control_size(ControlSize::Regular).variant(skin)
+            .on_press(move |s: &mut CompanionState| s.choose_stt_backend(backend))
+            .build(k).key(format!("stt-backend-{}", backend.label())));
+    }
+    choices
+}
+
+fn stt_api_key_row(s: &CompanionState, k: &Kit) -> El {
+    let mut providers = row().key("stt-provider").w_full().flex_wrap().gap(6.);
+    for provider in [SttApiProvider::Groq, SttApiProvider::Deepgram] {
+        let skin = if provider == s.cfg_snapshot.voice.stt_api_provider { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        providers = providers.child(Button::new(provider.label())
+            .control_size(ControlSize::Regular).variant(skin)
+            .on_press(move |s: &mut CompanionState| s.choose_stt_provider(provider))
+            .build(k).key(format!("stt-provider-{}", provider.label())));
+    }
+    col().w_full().gap(8.)
+        .child(providers)
+        .child(TextInput::new(&s.stt_key_edit)
+            .secure()
+            .width(None)
+            .placeholder("Speech-to-text API key")
+            .on_edit(|s: &mut CompanionState| &mut s.stt_key_edit)
+            .on_blur(|s: &mut CompanionState, _| {
+                s.commit_config(true);
+                if let Some(d) = &s.deps {
+                    d.voice.reload(s.cfg_snapshot.voice.clone());
+                }
+            })
+            .label("Speech API key (stored only on this computer)")
+            .build(k))
+}
+
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
+    if s.cfg_snapshot.voice.stt_backend != SttBackend::Local {
+        if s.voice_ui.ready {
+            return panel.child(field_label(&format!("{} is ready. Nothing to download.", s.voice_ui.backend_label)));
+        }
+        if let Some(error) = &s.voice_ui.last_error {
+            return panel.child(text(error.clone()).w_full().max_w(440.).wrap().color(warning_color()));
+        }
+        return panel.child(field_label("Checking speech recognition…"));
+    }
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
         return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
@@ -3136,8 +3213,14 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     })
     .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
-            .child(speech_options(s, k, "seg-speech-model", stack))
+            .child(field_label("Telegram TinyASR is built in — no model download. Or use your own Groq / Deepgram speech API key, also with nothing to download."))
+            .child(stt_backend_options(s, k))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::ApiKey).then(|| stt_api_key_row(s, k)))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| {
+                col().w_full().gap(12.)
+                    .child(field_label("Downloadable local models. Speech is transcribed on this computer."))
+                    .child(speech_options(s, k, "seg-speech-model", stack))
+            }))
             .child(legacy_speech)
             .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
                 toggle_row(

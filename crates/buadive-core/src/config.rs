@@ -256,8 +256,71 @@ impl NotchMode {
     }
 }
 
+/// Which speech-to-text engine hears the microphone.
+/// TinyAsr is the default: the Telegram TinyASR pack ships inside the app,
+/// so nothing has to be downloaded before voice works. ApiKey sends each
+/// utterance to a cloud speech API with the user's own key, also with no
+/// local model. Local is the older downloadable-model route, kept for
+/// people who already installed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttBackend {
+    #[default]
+    TinyAsr,
+    ApiKey,
+    Local,
+}
+
+impl SttBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttBackend::TinyAsr => "Telegram TinyASR (built in)",
+            SttBackend::ApiKey => "Speech API key (Groq / Deepgram)",
+            SttBackend::Local => "Local model (download)",
+        }
+    }
+}
+
+/// Cloud speech-to-text provider used when `stt_backend` is ApiKey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttApiProvider {
+    #[default]
+    Groq,
+    Deepgram,
+}
+
+impl SttApiProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttApiProvider::Groq => "Groq Whisper",
+            SttApiProvider::Deepgram => "Deepgram",
+        }
+    }
+}
+
+fn default_stt_language() -> String { "en".into() }
+fn default_tinyasr_pack() -> String { "en-ru-uk".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
+    /// Speech-to-text engine. Defaults to the built-in TinyASR pack.
+    #[serde(default)]
+    pub stt_backend: SttBackend,
+    /// Provider for the ApiKey backend.
+    #[serde(default)]
+    pub stt_api_provider: SttApiProvider,
+    /// The user's own speech-to-text API key. Stored only in the local
+    /// config file, never logged. Empty means the ApiKey backend cannot run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_api_key: String,
+    /// Language code for TinyASR and the API backend (for example en, hi).
+    #[serde(default = "default_stt_language")]
+    pub stt_language: String,
+    /// TinyASR language pack name. en-ru-uk ships inside the app; other
+    /// packs are fetched once, automatically, on first use.
+    #[serde(default = "default_tinyasr_pack")]
+    pub tinyasr_pack: String,
     pub enabled: bool,
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
@@ -360,6 +423,11 @@ impl Default for VoiceConfig {
     fn default() -> Self {
         let [transcribe_dll_path, stt_model_path, vad_model_path] = default_voice_paths();
         Self {
+            stt_backend: SttBackend::default(),
+            stt_api_provider: SttApiProvider::default(),
+            stt_api_key: String::new(),
+            stt_language: default_stt_language(),
+            tinyasr_pack: default_tinyasr_pack(),
             enabled: true,
             always_listening: false,
             input_device: None,

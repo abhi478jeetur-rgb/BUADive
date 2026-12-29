@@ -8,6 +8,8 @@ license.workspace = true
 anyhow.workspace = true
 buadive-core.workspace = true
 cpal.workspace = true
+flate2 = "1"
+reqwest = { workspace = true, features = ["blocking", "multipart"] }
 libloading.workspace = true
 ort.workspace = true
 parking_lot.workspace = true
