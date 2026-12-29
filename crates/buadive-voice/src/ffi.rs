@@ -410,6 +410,7 @@ fn join_clauses(left: &str, right: &str) -> String {
 pub struct TranscribeEngine {
     _lib: Option<Library>,
     tinyasr: Option<crate::tinyasr_backend::TinyAsrBackend>,
+    groq: Option<crate::groq_backend::GroqWhisperBackend>,
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
@@ -439,6 +440,9 @@ unsafe impl Send for TranscribeEngine {}
 
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
+        if let Some(groq_backend) = crate::groq_backend::GroqWhisperBackend::from_env() {
+            return Ok(Self::from_groq(groq_backend));
+        }
         let model_path = Path::new(&cfg.stt_model_path);
         if model_path
             .extension()
@@ -455,6 +459,49 @@ impl TranscribeEngine {
         )?;
         engine.cohere_vietnamese = cfg.cohere_vietnamese;
         Ok(engine)
+    }
+
+    pub fn from_groq(backend: crate::groq_backend::GroqWhisperBackend) -> Self {
+        let version = backend.version();
+        let model_label = backend.model_label().to_string();
+        unsafe extern "C" fn noop_status(_: c_int) -> *const c_char { c"".as_ptr() }
+        unsafe extern "C" fn noop_run_init(_: *mut TranscribeRunParams) {}
+        unsafe extern "C" fn noop_stream_init(_: *mut TranscribeStreamParams) {}
+        unsafe extern "C" fn noop_update_init(_: *mut TranscribeStreamUpdate) {}
+        unsafe extern "C" fn noop_text_init(_: *mut TranscribeStreamText) {}
+        unsafe extern "C" fn noop_close(_: *mut c_void) {}
+        unsafe extern "C" fn noop_begin(_: *mut c_void, _: *const TranscribeRunParams, _: *const TranscribeStreamParams) -> c_int { 0 }
+        unsafe extern "C" fn noop_feed(_: *mut c_void, _: *const f32, _: c_int, _: *mut TranscribeStreamUpdate) -> c_int { 0 }
+        unsafe extern "C" fn noop_fin(_: *mut c_void, _: *mut TranscribeStreamUpdate) -> c_int { 0 }
+        unsafe extern "C" fn noop_get(_: *mut c_void, _: *mut TranscribeStreamText) -> c_int { 0 }
+        unsafe extern "C" fn noop_reset(_: *mut c_void) {}
+        Self {
+            _lib: None,
+            tinyasr: None,
+            groq: Some(backend),
+            session: std::ptr::null_mut(),
+            version,
+            model_family: SttModelFamily::Generic,
+            cohere_vietnamese: false,
+            model_label,
+            fn_status_string: noop_status,
+            fn_run_params_init: noop_run_init,
+            fn_stream_params_init: noop_stream_init,
+            fn_stream_update_init: noop_update_init,
+            fn_stream_text_init: noop_text_init,
+            fn_moonshine_ext_init: None,
+            fn_parakeet_ext_init: None,
+            fn_close: noop_close,
+            fn_run: None,
+            fn_full_text: None,
+            fn_stream_begin: noop_begin,
+            fn_stream_feed: noop_feed,
+            fn_stream_finalize: noop_fin,
+            fn_stream_get_text: noop_get,
+            fn_stream_reset: noop_reset,
+            stream_active: false,
+            moonshine_window: MoonshineWindowedStream::default(),
+        }
     }
 
     pub fn load_tinyasr(asr_path: &Path, vad_path: &Path, n_threads: i32) -> Result<Self> {
@@ -475,6 +522,7 @@ impl TranscribeEngine {
         Ok(Self {
             _lib: None,
             tinyasr: Some(backend),
+            groq: None,
             session: std::ptr::null_mut(),
             version,
             model_family: SttModelFamily::Generic,
@@ -621,6 +669,7 @@ impl TranscribeEngine {
             Ok(Self {
                 _lib: Some(lib),
                 tinyasr: None,
+                groq: None,
                 session,
                 version,
                 model_family,
@@ -658,7 +707,7 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
-        if self.tinyasr.is_some() {
+        if self.tinyasr.is_some() || self.groq.is_some() {
             return false;
         }
         !matches!(self.model_family, SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
@@ -707,6 +756,11 @@ impl TranscribeEngine {
     }
 
     pub fn begin_stream(&mut self) -> Result<()> {
+        if let Some(ref mut gq) = self.groq {
+            gq.begin_stream();
+            self.stream_active = true;
+            return Ok(());
+        }
         if let Some(ref mut ta) = self.tinyasr {
             ta.begin_stream();
             self.stream_active = true;
@@ -793,6 +847,11 @@ impl TranscribeEngine {
     /// For Moonshine Streaming, runs bounded sliding-window `transcribe_run()` (~2–7x real-time on CPU)
     /// and skips empty post-commit silence so no hallucinations ever appear.
     pub fn feed_voiced(&mut self, samples_16k: &[f32], voiced: bool) -> Result<String> {
+        if let Some(ref mut gq) = self.groq {
+            let text = gq.feed_voiced(samples_16k, voiced)?;
+            self.stream_active = true;
+            return Ok(text);
+        }
         if let Some(ref mut ta) = self.tinyasr {
             let text = ta.feed_voiced(samples_16k, voiced)?;
             self.stream_active = true;
@@ -899,6 +958,10 @@ impl TranscribeEngine {
     }
 
     pub fn finalize(&mut self) -> Result<String> {
+        if let Some(ref mut gq) = self.groq {
+            self.stream_active = false;
+            return gq.finalize();
+        }
         if let Some(ref mut ta) = self.tinyasr {
             self.stream_active = false;
             return ta.finalize();
@@ -934,6 +997,11 @@ impl TranscribeEngine {
     }
 
     pub fn reset(&mut self) {
+        if let Some(ref mut gq) = self.groq {
+            gq.reset();
+            self.stream_active = false;
+            return;
+        }
         if let Some(ref mut ta) = self.tinyasr {
             ta.reset();
             self.stream_active = false;
@@ -952,6 +1020,9 @@ impl TranscribeEngine {
     }
 
     pub fn current_text(&self) -> Result<String> {
+        if let Some(ref gq) = self.groq {
+            return Ok(gq.current_text());
+        }
         if let Some(ref ta) = self.tinyasr {
             return Ok(ta.current_text());
         }

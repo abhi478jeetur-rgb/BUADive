@@ -5,6 +5,7 @@ pub mod corrector;
 #[cfg(target_os = "macos")]
 mod echo;
 pub mod ffi;
+pub mod groq_backend;
 pub mod resampler;
 pub mod ring;
 pub mod silero;
