@@ -1,5 +1,5 @@
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::stt::SttEngine;
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
@@ -265,14 +265,14 @@ fn run_with_config(
         cfg.speaker_threshold,
         profile,
     );
-    let mut engine: Option<TranscribeEngine> = None;
+    let mut engine: Option<SttEngine> = None;
     let mut active_backend_label = String::new();
     let mut unloaded_for_idle = false;
     if cfg.enabled {
-        match TranscribeEngine::load_for_voice(cfg) {
+        match SttEngine::load_for_voice(cfg) {
             Ok(eng) => {
-                let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
-                tracing::info!("Local STT ready: {}", label);
+                let label = format!("{} ({})", eng.model_label(), eng.version());
+                tracing::info!("Speech recognition ready: {}", label);
                 active_backend_label = label.clone();
                 let mut st = ui.write();
                 st.ready = true;
@@ -283,12 +283,12 @@ fn run_with_config(
                 engine = Some(eng);
             }
             Err(e) => {
-                tracing::warn!("Local STT unavailable (text steering still active): {e:#}");
+                tracing::warn!("Speech recognition unavailable (text steering still active): {e:#}");
                 let mut st = ui.write();
                 st.ready = false;
                 st.unloaded_idle = false;
                 st.reloading = false;
-                st.backend_label = "Text mode (local speech model unavailable)".into();
+                st.backend_label = "Text mode (speech recognition unavailable)".into();
                 st.last_error = Some(format!("{e:#}"));
             }
         }
@@ -333,9 +333,9 @@ fn run_with_config(
                     st.backend_label = "Loading speech model…".into();
                     st.last_error = None;
                 }
-                match TranscribeEngine::load_for_voice(cfg) {
+                match SttEngine::load_for_voice(cfg) {
                     Ok(eng) => {
-                        let label = format!("{} (transcribe.cpp {})", eng.model_label(), eng.version());
+                        let label = format!("{} ({})", eng.model_label(), eng.version());
                         tracing::info!("Reloaded local STT on shortcut wake: {}", label);
                         active_backend_label = label.clone();
                         engine = Some(eng);
@@ -396,6 +396,7 @@ fn run_with_config(
                 &confirm_transcript,
                 &cmd_rx,
                 &mut selected_device,
+                cfg.raw_microphone,
                 cfg.contextual_correction,
                 corrector,
                 &speaker_verifier,
@@ -605,8 +606,43 @@ fn build_resampled_input_stream(
     Ok(stream)
 }
 
+/// Keeps the microphone on until it is dropped.
+enum OpenMic {
+    Shared { _stream: cpal::Stream },
+    #[cfg(windows)]
+    Raw { _mic: crate::raw_mic::RawMic },
+}
+
+/// Starts the microphone without the driver's effects.
+#[cfg(windows)]
+fn start_raw_mic(dev_name: &str) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+    let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
+    let mic = crate::raw_mic::RawMic::open(dev_name, move |rate, channels| {
+        let mut resampler = Resampler16k::new(rate, channels);
+        move |data: &[f32]| {
+            let mono16 = resampler.push_interleaved(data);
+            if !mono16.is_empty() {
+                let _ = pcm_tx.try_send(mono16);
+            }
+        }
+    })?;
+    tracing::info!(
+        "Always-listening mic started without driver effects: {} ({}Hz, {}ch)",
+        dev_name, mic.sample_rate, mic.channels
+    );
+    Ok((OpenMic::Raw { _mic: mic }, pcm_rx))
+}
+
 /// Starts the microphone as it is, with whatever it hears.
-fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Stream, mpsc::Receiver<Vec<f32>>)> {
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(OpenMic, mpsc::Receiver<Vec<f32>>)> {
+    #[cfg(windows)]
+    if raw {
+        match start_raw_mic(dev_name) {
+            Ok(mic) => return Ok(mic),
+            Err(e) => tracing::warn!("Using the microphone with the driver's effects: {e:#}"),
+        }
+    }
     let (stream_cfg, sample_fmt) = open_default_input_config(device)?;
     let src_rate = stream_cfg.sample_rate.0;
     let channels = stream_cfg.channels as usize;
@@ -623,13 +659,13 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str) -> Result<(cpal::Strea
     let (pcm_tx, pcm_rx) = mpsc::sync_channel::<Vec<f32>>(1024);
     let stream = build_resampled_input_stream(device, &stream_cfg, sample_fmt, pcm_tx)?;
     stream.play()?;
-    Ok((stream, pcm_rx))
+    Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
 }
 
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
-    stt: &mut TranscribeEngine,
+    stt: &mut SttEngine,
     steerer: &mut IncrementalWordSteerer,
     vad: &mut VadEngine,
     hub: &SteeringHub,
@@ -639,6 +675,7 @@ fn run_continuous_listening(
     confirm_transcript: &Arc<RwLock<String>>,
     cmd_rx: &mpsc::Receiver<VoiceCmd>,
     selected_device: &mut Option<String>,
+    raw_microphone: bool,
     contextual_correction: bool,
     corrector: &ContextSpeechCorrector,
     speaker_verifier: &SpeakerVerifier,
@@ -654,9 +691,9 @@ fn run_continuous_listening(
         quiet_mic.as_mut().map(|mic| mic.listen()).transpose()?
     };
     #[cfg(target_os = "macos")]
-    let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name)?) } else { None };
+    let plain = if quiet.is_none() { Some(start_plain_mic(&device, &dev_name, raw_microphone)?) } else { None };
     #[cfg(not(target_os = "macos"))]
-    let plain = Some(start_plain_mic(&device, &dev_name)?);
+    let plain = Some(start_plain_mic(&device, &dev_name, raw_microphone)?);
     let pcm_rx = plain.as_ref().map(|(_, rx)| rx);
     #[cfg(target_os = "macos")]
     let pcm_rx = quiet.as_ref().map(|mic| mic.audio()).or(pcm_rx);
@@ -1362,6 +1399,7 @@ fn is_cancel_command(text: &str) -> bool {
     let clean = buadive_core::russian::command(&clean)
         .or_else(|| buadive_core::arabic::command(&clean))
         .or_else(|| buadive_core::indonesian::command(text).map(Into::into))
+        .or_else(|| buadive_core::romanian::command(text))
         .unwrap_or(clean);
     let mut command = clean.as_str();
     let prefixes = ["okay ", "ok ", "hey ", "no ", "wait ", "please ", "just "].into_iter();
@@ -1402,6 +1440,16 @@ fn indonesian_stop_words_cancel_but_requests_that_contain_them_do_not() {
         assert!(is_cancel_command(text), "{text}");
     }
     for text in ["Jangan berhenti", "Jangan tutup jendela", "Batalkan", "Batalkan pesanan ini", "Berhenti berlangganan", "Tunggu"] {
+        assert!(!is_cancel_command(text), "{text}");
+    }
+}
+
+#[test]
+fn romanian_stop_words_cancel_but_requests_that_contain_them_do_not() {
+    for text in ["Oprește.", "Oprește-te!", "Opreste", "Gata, oprește-te, te rog.", "Ajunge!", "Anulare"] {
+        assert!(is_cancel_command(text), "{text}");
+    }
+    for text in ["Nu te opri", "Oprește muzica", "Anulează", "Anulează comanda", "Așteaptă", "Nu închide fereastra"] {
         assert!(!is_cancel_command(text), "{text}");
     }
 }

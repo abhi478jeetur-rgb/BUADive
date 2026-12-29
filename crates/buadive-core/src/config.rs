@@ -256,8 +256,71 @@ impl NotchMode {
     }
 }
 
+/// Which speech-to-text engine hears the microphone.
+/// TinyAsr is the default: the Telegram TinyASR pack ships inside the app,
+/// so nothing has to be downloaded before voice works. ApiKey sends each
+/// utterance to a cloud speech API with the user's own key, also with no
+/// local model. Local is the older downloadable-model route, kept for
+/// people who already installed one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttBackend {
+    #[default]
+    TinyAsr,
+    ApiKey,
+    Local,
+}
+
+impl SttBackend {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttBackend::TinyAsr => "Telegram TinyASR (built in)",
+            SttBackend::ApiKey => "Speech API key (Groq / Deepgram)",
+            SttBackend::Local => "Local model (download)",
+        }
+    }
+}
+
+/// Cloud speech-to-text provider used when `stt_backend` is ApiKey.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SttApiProvider {
+    #[default]
+    Groq,
+    Deepgram,
+}
+
+impl SttApiProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            SttApiProvider::Groq => "Groq Whisper",
+            SttApiProvider::Deepgram => "Deepgram",
+        }
+    }
+}
+
+fn default_stt_language() -> String { "en".into() }
+fn default_tinyasr_pack() -> String { "en-ru-uk".into() }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
+    /// Speech-to-text engine. Defaults to the built-in TinyASR pack.
+    #[serde(default)]
+    pub stt_backend: SttBackend,
+    /// Provider for the ApiKey backend.
+    #[serde(default)]
+    pub stt_api_provider: SttApiProvider,
+    /// The user's own speech-to-text API key. Stored only in the local
+    /// config file, never logged. Empty means the ApiKey backend cannot run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_api_key: String,
+    /// Language code for TinyASR and the API backend (for example en, hi).
+    #[serde(default = "default_stt_language")]
+    pub stt_language: String,
+    /// TinyASR language pack name. en-ru-uk ships inside the app; other
+    /// packs are fetched once, automatically, on first use.
+    #[serde(default = "default_tinyasr_pack")]
+    pub tinyasr_pack: String,
     pub enabled: bool,
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
@@ -265,11 +328,17 @@ pub struct VoiceConfig {
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
+    /// Windows: take the microphone's sound before the driver's noise removal, when the driver allows it
+    #[serde(default)]
+    pub raw_microphone: bool,
     pub transcribe_dll_path: String,
     pub stt_model_path: String,
     /// Pin the source language for Cohere Transcribe 2. Other backends ignore this.
     #[serde(default)]
     pub cohere_vietnamese: bool,
+    /// Write what Parakeet Ultra hears with Romanian letters. It picks an alphabet by itself, even Cyrillic.
+    #[serde(default)]
+    pub romanian_speech: bool,
     pub vad_model_path: String,
     /// Number of new words before firing an incremental mid-flight steer
     pub steer_word_stride: usize,
@@ -311,55 +380,62 @@ fn default_voice_paths() -> [String; 3] {
 /// Speech library, speech model and voice detector.
 #[cfg(windows)]
 fn default_voice_paths() -> [String; 3] {
-        let local_app_data = std::env::var("LOCALAPPDATA")
-            .unwrap_or_else(|_| r"C:\Users\alish\AppData\Local".to_string());
-        let pack = PathBuf::from(&local_app_data).join(r"BUADive-Computer\voice-0.6");
-        let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
-        let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
-        let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
-        let vad = pack.join("silero_vad.onnx");
-        let dll = pack.join("transcribe.dll");
-        let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
-        let installed =
-            pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
-        let candidates = [
-            r"C:\AppsNew\LocalJarvis\.venv\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            r"C:\AppsNew\LocalJarvis\.runtime\verify\Lib\site-packages\transcribe_cpp_native\_native\transcribe.dll".to_string(),
-            format!(r"{local_app_data}\Handy\transcribe.dll"),
-        ];
-        let transcribe_dll_path = candidates
-            .iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .cloned()
-            .unwrap_or_else(|| candidates[2].clone());
-        let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
-            cohere
-        } else if let Some(ms) = find_moonshine_medium() {
-            ms
-        } else if let Some(q8) = find_handy_q8_nemotron() {
-            q8
-        } else if installed && legacy_model.is_file() {
-            legacy_model.to_string_lossy().into_owned()
-        } else {
-            cohere_pack.to_string_lossy().into_owned()
-        };
-        [
-            if pack_runtime { dll.to_string_lossy().into_owned() } else { transcribe_dll_path },
-            stt_model_path,
-            if pack_runtime { vad.to_string_lossy().into_owned() } else { r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".to_string() },
-        ]
+    let base = crate::paths::local_data_root().unwrap_or_default();
+    let pack = base.join("BUADive-Computer").join("voice-0.6");
+    let cohere_pack = pack.join("cohere-transcribe-2.0-nano-Q4_K_M.gguf");
+    let moonshine_pack = pack.join("moonshine-streaming-medium-Q8_0.gguf");
+    let legacy_model = pack.join("nemotron-3.5-asr-streaming-0.6b-Q5_K_M.gguf");
+    let vad = pack.join("silero_vad.onnx");
+    let dll = pack.join("transcribe.dll");
+    let pack_runtime = dll.is_file() && vad.is_file() && pack.join("onnxruntime.dll").is_file();
+    let installed =
+        pack_runtime && (cohere_pack.is_file() || moonshine_pack.is_file() || legacy_model.is_file());
+
+    // Default cleanly to the per-user voice-0.6 pack directory (never hardcoded maintainer paths!).
+    // Probe Handy's installed DLL only if it actually exists on this machine.
+    let handy_dll = base.join("Handy").join("transcribe.dll");
+    let transcribe_dll_path = if pack_runtime || dll.is_file() {
+        dll.to_string_lossy().into_owned()
+    } else if handy_dll.is_file() {
+        handy_dll.to_string_lossy().into_owned()
+    } else {
+        dll.to_string_lossy().into_owned()
+    };
+    let stt_model_path = if let Some(cohere) = find_cohere_2_nano() {
+        cohere
+    } else if let Some(ms) = find_moonshine_medium() {
+        ms
+    } else if let Some(q8) = find_handy_q8_nemotron() {
+        q8
+    } else if installed && legacy_model.is_file() {
+        legacy_model.to_string_lossy().into_owned()
+    } else {
+        cohere_pack.to_string_lossy().into_owned()
+    };
+    [
+        transcribe_dll_path,
+        stt_model_path,
+        vad.to_string_lossy().into_owned(),
+    ]
 }
 
 impl Default for VoiceConfig {
     fn default() -> Self {
         let [transcribe_dll_path, stt_model_path, vad_model_path] = default_voice_paths();
         Self {
+            stt_backend: SttBackend::default(),
+            stt_api_provider: SttApiProvider::default(),
+            stt_api_key: String::new(),
+            stt_language: default_stt_language(),
+            tinyasr_pack: default_tinyasr_pack(),
             enabled: true,
             always_listening: false,
             input_device: None,
+            raw_microphone: false,
             transcribe_dll_path,
             stt_model_path,
             cohere_vietnamese: false,
+            romanian_speech: false,
             vad_model_path,
             steer_word_stride: 3,
             vad_silence_ms: 780,
@@ -383,12 +459,26 @@ pub enum SpeechModel {
     GigaAm,
     Qwen3Asr,
     WhisperUrdu,
+    ParakeetUltra,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 5] = [Self::Cohere2Nano, Self::Moonshine, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    pub const ALL: [Self; 6] = [
+        Self::Cohere2Nano,
+        Self::Moonshine,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 4] = [Self::Cohere2Nano, Self::GigaAm, Self::Qwen3Asr, Self::WhisperUrdu];
+    pub const PRIMARY: [Self; 5] = [
+        Self::Cohere2Nano,
+        Self::GigaAm,
+        Self::Qwen3Asr,
+        Self::WhisperUrdu,
+        Self::ParakeetUltra,
+    ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
 
@@ -406,6 +496,8 @@ impl SpeechModel {
             Self::GigaAm
         } else if name.contains("qwen3-asr") {
             Self::Qwen3Asr
+        } else if name.contains("parakeet-ultra") {
+            Self::ParakeetUltra
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -420,6 +512,7 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM v4",
             Self::Qwen3Asr => "Qwen3-ASR",
             Self::WhisperUrdu => "Whisper Small",
+            Self::ParakeetUltra => "Parakeet Ultra",
         }
     }
 
@@ -430,6 +523,7 @@ impl SpeechModel {
             Self::GigaAm => "Russian + English",
             Self::Qwen3Asr => "Indonesian + English",
             Self::WhisperUrdu => "Urdu",
+            Self::ParakeetUltra => "Romanian + 24 languages",
         }
     }
 
@@ -440,6 +534,7 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM v4 (Russian + English)",
             Self::Qwen3Asr => "Qwen3-ASR (Indonesian + English)",
             Self::WhisperUrdu => "Whisper Small (Urdu)",
+            Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
         }
     }
 
@@ -450,12 +545,13 @@ impl SpeechModel {
             Self::GigaAm => "GigaAM (RU+EN)",
             Self::Qwen3Asr => "Qwen3 (ID+EN)",
             Self::WhisperUrdu => "Urdu (PK)",
+            Self::ParakeetUltra => "Parakeet (25 lang)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano | Self::Qwen3Asr => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm => "Q8_0",
         }
@@ -468,6 +564,7 @@ impl SpeechModel {
             Self::GigaAm => "gigaam-v4-e2e-rnnt-Q8_0.gguf",
             Self::Qwen3Asr => "Qwen3-ASR-0.6B-Q4_K_M.gguf",
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
+            Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
         }
     }
 
@@ -475,7 +572,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra => {
                 let base = crate::paths::local_data_root()?.join("BUADive-Computer");
                 ["models", "voice-0.6"]
                     .iter()
@@ -583,6 +680,9 @@ pub struct ByokConfig {
     pub freebuff_api_key: String,
     #[serde(default)]
     pub gemini_base_url: String,
+    /// The key has the small limits of Google's free tier, so requests are saved
+    #[serde(default)]
+    pub gemini_free_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -799,6 +899,22 @@ impl AppConfig {
         cfg!(unix) && self.answers_on_screen
     }
 
+    /// Sends no request to check the model before a local command, and none for a sentence that is
+    /// still being spoken.
+    pub fn saves_model_requests(&self) -> bool {
+        self.provider == ProviderKind::GeminiByok && self.api().gemini_free_key
+    }
+
+    /// The model that takes over single turns of complex or stuck tasks. Empty when there is none.
+    pub fn strong_model(&self) -> &str {
+        let chosen = self.stuck_escalation_model.trim();
+        if chosen.is_empty() && self.saves_model_requests() && self.model.contains("flash-lite") {
+            "gemini-helium"
+        } else {
+            chosen
+        }
+    }
+
     pub fn is_app_excluded(&self, process_name: &str, window_title: &str) -> bool {
         is_excluded_app(&self.excluded_apps, process_name, window_title)
     }
@@ -813,6 +929,11 @@ impl AppConfig {
 
     pub fn api(&self) -> &ByokConfig {
         self.account(&self.provider).filter(|a| a.kind.is_byok()).map_or(&self.byok, |a| &a.api)
+    }
+
+    pub fn api_mut(&mut self) -> &mut ByokConfig {
+        let account = self.accounts.iter_mut().find(|a| a.kind.is_byok() && a.kind == self.provider && a.selected);
+        account.map_or(&mut self.byok, |a| &mut a.api)
     }
 
     pub fn save_model(&mut self) {
@@ -891,10 +1012,31 @@ impl AppConfig {
                 {
                     cfg.model = "default".to_string();
                 }
+                cfg.replace_retired_gemini_models();
+                cfg.repair_legacy_voice_paths();
                 return cfg;
             }
         }
         Self::default()
+    }
+
+    /// Repairs stale nonexistent legacy maintainer paths persisted by earlier Windows builds (#64).
+    pub fn repair_legacy_voice_paths(&mut self) {
+        let [def_dll, def_model, def_vad] = default_voice_paths();
+        let is_legacy_maintainer = |p: &str| {
+            let low = p.to_ascii_lowercase();
+            (low.contains(r"\localjarvis\") || low.contains("/localjarvis/") || low.contains(r"\users\alish\"))
+                && !std::path::Path::new(p).is_file()
+        };
+        if is_legacy_maintainer(&self.voice.transcribe_dll_path) {
+            self.voice.transcribe_dll_path = def_dll;
+        }
+        if is_legacy_maintainer(&self.voice.stt_model_path) {
+            self.voice.stt_model_path = def_model;
+        }
+        if is_legacy_maintainer(&self.voice.vad_model_path) {
+            self.voice.vad_model_path = def_vad;
+        }
     }
 
     /// Migrates legacy combined Antigravity IDs like `"gemini-helium-low"` into clean base model
@@ -927,6 +1069,21 @@ impl AppConfig {
                 self.model = base.to_string();
                 self.reasoning_effort = eff;
                 break;
+            }
+        }
+    }
+
+    /// Google retired Gemini 2.5 Flash and Pro and names these replacements.
+    fn replace_retired_gemini_models(&mut self) {
+        let kind = ProviderKind::GeminiByok;
+        let current = (self.provider == kind).then_some(&mut self.model);
+        let default = self.default_models.get_mut(&kind).map(|(model, _)| model);
+        let accounts = self.accounts.iter_mut().filter(|a| a.kind == kind).map(|a| &mut a.model);
+        for model in current.into_iter().chain(default).chain(accounts) {
+            match model.trim() {
+                "gemini-2.5-flash" => *model = "gemini-3.5-flash-lite".to_string(),
+                "gemini-2.5-pro" => *model = "gemini-3.8-flash".to_string(),
+                _ => {}
             }
         }
     }
@@ -1088,6 +1245,21 @@ mod tests {
     }
 
     #[test]
+    fn default_voice_paths_never_hardcode_maintainer_paths_and_migration_heals_them() {
+        let voice = VoiceConfig::default();
+        for p in [&voice.transcribe_dll_path, &voice.stt_model_path, &voice.vad_model_path] {
+            let low = p.to_ascii_lowercase();
+            assert!(!low.contains("localjarvis"), "hardcoded LocalJarvis path leaked: {p}");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.voice.vad_model_path = r"C:\AppsNew\LocalJarvis\models\silero_vad.onnx".into();
+        cfg.voice.transcribe_dll_path = r"C:\AppsNew\LocalJarvis\.venv\transcribe.dll".into();
+        cfg.repair_legacy_voice_paths();
+        assert!(!cfg.voice.vad_model_path.to_ascii_lowercase().contains("localjarvis"));
+        assert!(!cfg.voice.transcribe_dll_path.to_ascii_lowercase().contains("localjarvis"));
+    }
+
+    #[test]
     fn cli_isolation_survives_reload_and_only_applies_to_codex_and_claude() {
         let cfg = AppConfig { cli_isolation: true, ..AppConfig::default() };
         let saved = serde_json::to_value(cfg).unwrap();
@@ -1124,6 +1296,46 @@ mod tests {
         cfg.normalize_model_variant();
         assert_eq!(cfg.model, "gemini-4-neon");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::High);
+    }
+
+    #[test]
+    fn helium_helps_flash_lite_on_a_free_gemini_key() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-3.5-flash-lite".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.strong_model(), "");
+        cfg.api_mut().gemini_free_key = true;
+        assert!(cfg.saves_model_requests());
+        assert_eq!(cfg.strong_model(), "gemini-helium");
+        cfg.model = "gemini-4-carbon".into();
+        assert_eq!(cfg.strong_model(), "");
+        cfg.provider = ProviderKind::OpenAiByok;
+        assert!(!cfg.saves_model_requests());
+        cfg.stuck_escalation_model = "deep-model".into();
+        assert_eq!(cfg.strong_model(), "deep-model");
+    }
+
+    #[test]
+    fn retired_gemini_models_are_replaced() {
+        let mut cfg = AppConfig {
+            provider: ProviderKind::GeminiByok,
+            model: "gemini-2.5-flash".into(),
+            ..Default::default()
+        };
+        cfg.save_model();
+        cfg.add_account(ProviderKind::GeminiByok, "Work", "gemini-2.5-pro").unwrap();
+        cfg.replace_retired_gemini_models();
+        assert_eq!(cfg.model, "gemini-3.8-flash");
+        assert_eq!(cfg.accounts[0].model, "gemini-3.8-flash");
+        assert_eq!(cfg.default_models[&ProviderKind::GeminiByok].0, "gemini-3.5-flash-lite");
+
+        for model in ["gemini-3.5-flash-lite", "gemini-4-carbon"] {
+            cfg.model = model.into();
+            cfg.replace_retired_gemini_models();
+            assert_eq!(cfg.model, model);
+        }
     }
 
     #[test]

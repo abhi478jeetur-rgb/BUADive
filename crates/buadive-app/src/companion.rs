@@ -5,7 +5,8 @@ use buadive_agent::{
     TestMode,
 };
 use buadive_core::{
-    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel,
+    AppConfig, NotchMode, ProviderKind, ReasoningEffort, RunTrace, SpeechModel, SttApiProvider,
+    SttBackend,
     SteerEvent, SteeringHub, TraceEventKind,
 };
 use buadive_providers::{
@@ -102,6 +103,25 @@ static ICON_WIN_CLOSE: Icon = Icon {
     body: r#"<path d="M4.2 4.2L11.8 11.8M11.8 4.2L4.2 11.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+const FEEDBACK_FORM_URL: &str = "https://forms.gle/5bHhbgA2NSRwJCUM9";
+const APP_SHORT_VERSION: &str = concat!(
+    "v",
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR")
+);
+
+static ICON_FEEDBACK: Icon = Icon {
+    name: "buadive-feedback",
+    view: 16.0,
+    body: r#"<path d="M2.5 3.2h11a1 1 0 0 1 1 1v7.1a1 1 0 0 1-1 1H6.2l-3.2 2.2v-2.2h-.5a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.25" stroke-linejoin="round" fill="none"/><path d="M5.2 6.8h5.6M5.2 9.4h3.6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/>"#,
+};
+static ICON_EXTERNAL: Icon = Icon {
+    name: "buadive-external",
+    view: 16.0,
+    body: r#"<path d="M9.5 3h3.5v3.5M13 3l-5.5 5.5M6.5 4.2H4a1.2 1.2 0 0 0-1.2 1.2V12A1.2 1.2 0 0 0 4 13.2h6.6a1.2 1.2 0 0 0 1.2-1.2V9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+
 // Companion palette. The overlay owns its own colours and text metrics.
 fn bg_void() -> Color { Color::srgb(0x000000) }
 fn bg_sidebar() -> Color { Color::srgb(0x050506) }
@@ -186,6 +206,7 @@ pub struct CompanionState {
     anthropic_url_edit: TextEdit,
     gemini_key_edit: TextEdit,
     freebuff_key_edit: TextEdit,
+    stt_key_edit: TextEdit,
     gemini_url_edit: TextEdit,
     #[cfg(target_os = "linux")]
     jev_key: jev::KeyForm,
@@ -265,6 +286,7 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(&cfg.api().anthropic_base_url),
             gemini_key_edit: TextEdit::new(&cfg.api().gemini_api_key),
             freebuff_key_edit: TextEdit::new(&cfg.api().freebuff_api_key),
+            stt_key_edit: TextEdit::new(&cfg.voice.stt_api_key),
             gemini_url_edit: TextEdit::new(&cfg.api().gemini_base_url),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -410,6 +432,7 @@ impl CompanionState {
             anthropic_url_edit: TextEdit::new(""),
             gemini_key_edit: TextEdit::new(""),
             freebuff_key_edit: TextEdit::new(""),
+            stt_key_edit: TextEdit::new(""),
             gemini_url_edit: TextEdit::new(""),
             #[cfg(target_os = "linux")]
             jev_key: jev::KeyForm::new(),
@@ -489,6 +512,7 @@ impl CompanionState {
                     short_label: "Antigravity".into(),
                     command: "agy".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Local\agy\bin\agy.EXE".into()),
@@ -526,6 +550,7 @@ impl CompanionState {
                     short_label: "Codex".into(),
                     command: "codex".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\codex.cmd".into()),
@@ -549,6 +574,7 @@ impl CompanionState {
                     short_label: "Claude".into(),
                     command: "claude".into(),
                     installed: true,
+                    outdated: None,
                     signed_in: Some(true),
                     account_email: None,
                     executable_path: Some(r"C:\Users\alish\AppData\Roaming\npm\claude.cmd".into()),
@@ -703,15 +729,16 @@ impl CompanionState {
         let engine = deps.harness.providers.for_account(id);
         self.connecting = Some(kind.clone());
         let onboarding = self.setup_page.is_some();
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
             engine.disconnect(&kind).await;
             let result = crate::dependencies::setup(&kind, installed, id, logout).await;
             engine.disconnect(&kind).await;
-            let list = probe_all_providers(false).await;
+            let list = probe_all_providers(false, &last).await;
             handle.update(move |s, _| {
                 s.connecting = None;
                 s.logging_out = false;
-                s.providers = list;
+                s.set_providers(list);
                 if result.is_ok() && installed { s.reset_session(); }
                 if onboarding && result.is_ok() && s.setup_page.is_some() {
                     if s.providers.iter().any(|p| p.kind == kind && p.installed) {
@@ -766,6 +793,31 @@ impl CompanionState {
         if let Some(path) = path {
             self.cfg_snapshot.voice.stt_model_path = path;
             self.activate_speech_model("active");
+        }
+    }
+
+    /// Switch the speech-to-text engine: built-in TinyASR, an API key, or
+    /// the older downloadable local model. No download for the first two.
+    fn choose_stt_backend(&mut self, backend: SttBackend) {
+        self.cfg_snapshot.voice.stt_backend = backend;
+        self.cfg_snapshot.voice.enabled = true;
+        self.setup_error = None;
+        self.commit_config(true);
+        if let Some(d) = &self.deps {
+            d.voice.reload(self.cfg_snapshot.voice.clone());
+            self.voice_ui.last_error = None;
+            self.voice_ui.backend_label = format!("Loading {}…", backend.label());
+        }
+        self.toast = Some(format!("{} active", backend.label()));
+    }
+
+    fn choose_stt_provider(&mut self, provider: SttApiProvider) {
+        self.cfg_snapshot.voice.stt_api_provider = provider;
+        self.commit_config(true);
+        if self.cfg_snapshot.voice.stt_backend == SttBackend::ApiKey {
+            if let Some(d) = &self.deps {
+                d.voice.reload(self.cfg_snapshot.voice.clone());
+            }
         }
     }
 
@@ -1011,8 +1063,14 @@ impl CompanionState {
         self.prewarm_selected_provider();
     }
 
+    fn selected_outdated(&self) -> bool {
+        self.providers.iter().any(|p| p.kind == self.cfg_snapshot.provider && p.outdated.is_some())
+    }
+
+    /// Does nothing while the selected CLI is known to be too old to start.
     fn prewarm_selected_provider(&self) {
         let Some(ref deps) = self.deps else { return };
+        if self.selected_outdated() { return; }
         let providers = deps
             .harness
             .providers
@@ -1158,6 +1216,7 @@ impl CompanionState {
         api.gemini_api_key = self.gemini_key_edit.text.trim().to_string();
         api.freebuff_api_key = self.freebuff_key_edit.text.trim().to_string();
         api.gemini_base_url = self.gemini_url_edit.text.trim().to_string();
+        self.cfg_snapshot.voice.stt_api_key = self.stt_key_edit.text.trim().to_string();
 
         if let Some(ref deps) = self.deps {
             let account = self.cfg_snapshot.account_id(&self.cfg_snapshot.provider);
@@ -1186,11 +1245,12 @@ impl CompanionState {
         if live {
             self.toast = Some("Looking for installed providers…".into());
         }
+        let last = self.providers.clone();
         deps.runtime.spawn(async move {
-            let list = probe_all_providers(live).await;
+            let list = probe_all_providers(live, &last).await;
             handle.update(move |s, _| {
                 if version != s.discovery_version { return; }
-                s.providers = list;
+                s.set_providers(list);
                 s.connection_note = None;
                 s.discovering_providers = false;
                 if live {
@@ -1198,6 +1258,43 @@ impl CompanionState {
                 }
             });
         });
+    }
+
+    /// Every full refresh ends here, so prewarming resumes once the selected CLI is confirmed
+    /// supported. Returns whether it did.
+    fn set_providers(&mut self, list: Vec<ProviderStatus>) -> bool {
+        let held = self.selected_outdated();
+        self.providers = list;
+        let resumed = held && !self.selected_outdated();
+        if resumed { self.prewarm_selected_provider(); }
+        resumed
+    }
+
+    fn apply_recheck(&mut self, fresh: ProviderStatus) -> bool {
+        let mut list = self.providers.clone();
+        let Some(old) = list.iter_mut().find(|p| p.kind == fresh.kind) else { return false };
+        if old.installed == fresh.installed && old.outdated == fresh.outdated { return false; }
+        *old = fresh;
+        self.connection_note = None;
+        self.set_providers(list)
+    }
+
+    /// Picks up a CLI the user updated in their own terminal. Also covers one that went missing
+    /// while outdated, since an updater can remove the old copy before adding the new one.
+    fn recheck_outdated(&mut self) {
+        let (Some(deps), Some(handle)) = (self.deps.clone(), self.app_handle.clone()) else { return };
+        if self.connecting.is_some() || self.discovering_providers || self.live_status.running { return; }
+        let version = self.discovery_version;
+        for (kind, known) in self.providers.iter().filter_map(|p| Some((p.kind.clone(), p.outdated.clone()?))) {
+            let handle = handle.clone();
+            deps.runtime.spawn(async move {
+                let fresh = buadive_providers::discover_provider(kind, false, Some(known)).await;
+                handle.update(move |s, _| {
+                    if version != s.discovery_version || s.connecting.is_some() { return; }
+                    s.apply_recheck(fresh);
+                });
+            });
+        }
     }
 
     fn run_deterministic_sandbox(&mut self) {
@@ -1294,6 +1391,7 @@ fn speech_help(model: SpeechModel) -> &'static str {
         SpeechModel::GigaAm => "Russian + English, runs locally",
         SpeechModel::Qwen3Asr => "Indonesian + English, runs locally",
         SpeechModel::WhisperUrdu => "Urdu (Pakistan), runs locally",
+        SpeechModel::ParakeetUltra => "Romanian + 24 European languages, runs locally",
         SpeechModel::Moonshine => "Legacy English model (retired — Cohere 2 Nano recommended)",
     }
 }
@@ -1342,11 +1440,11 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
         1 => {
             center = center.child(crate::art::light(content_width.min(470.), 1.))
                 .child(heading("Set up voice input"))
-                .child(note("Choose a language for local transcription. You can also continue with text."))
+                .child(note("Telegram TinyASR is built in, so voice works with no model download. You can also use a speech API key, or continue with text."))
                 .child(note("Your chosen model receives commands and screen context."))
                 .child(el().h(6.))
                 .child(
-                    speech_options(s, k, "welcome-speech-model", small),
+                    stt_backend_options(s, k),
                 )
                 .child(el().h(6.))
                 .child(voice_setup(s, k))
@@ -1358,17 +1456,20 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             for provider in s.providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex)) {
                 choices = choices.child(provider_button(s, provider, k, "welcome"));
             }
-            let available = s.providers.iter().any(|p| p.kind == s.cfg_snapshot.provider && p.installed);
+            let selected = s.providers.iter().find(|p| p.kind == s.cfg_snapshot.provider && p.installed);
             center = center.child(logo(84.)).child(heading("You’re in control."))
                 .child(note(&format!("{} toggles the microphone. {} ends the task.", s.cfg_snapshot.hotkeys.toggle_notch,
                     if s.cfg_snapshot.hide_notch { "Esc" } else { "Stop on the notch" })))
                 .child(note("Try saying “Open YouTube” or type a task."))
                 .child(el().h(12.))
                 .child(note(&format!("{}  ·  {}", s.cfg_snapshot.model_pill_label(),
-                    if available { "Provider detected" } else { "Choose one provider to get started" })))
+                    match selected {
+                        Some(p) if p.needs_update().is_some() => "Update needed",
+                        Some(_) => "Provider detected",
+                        None => "Choose one provider to get started",
+                    })))
                 .child(choices)
-                .child(text(s.connection_note.clone().unwrap_or_else(||
-                    format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE).into()))
+                .child(text(s.connection_note.clone().unwrap_or_else(|| welcome_note(&s.providers)))
                     .w(content_width.min(560.)).wrap().align(rune::Align::Center)
                     .font(inter_style(13., 420.).lh(19.)).color(text_muted()))
                 .child(row().w_full().flex_wrap().gap(12.).center()
@@ -1395,6 +1496,21 @@ fn welcome(s: &CompanionState, page: usize, k: &Kit, window: (f32, f32)) -> El {
             .child(Button::new("Skip setup").variant(ButtonVariant::GhostMuted)
                 .on_press(|s: &mut CompanionState| s.finish_setup(false)).build(k).key("intro-skip")))
         .child(center).child(dots)
+}
+
+/// Explains the provider buttons on the welcome screen.
+fn welcome_note(providers: &[ProviderStatus]) -> String {
+    let offered = || providers.iter().filter(|p| matches!(p.kind, ProviderKind::Antigravity | ProviderKind::Codex));
+    let updates: Vec<_> = offered()
+        .filter_map(|p| Some(p.needs_update()?.message(p.kind.short_name())))
+        .collect();
+    if !updates.is_empty() {
+        updates.join("\n")
+    } else if offered().all(|p| p.installed) {
+        "Sign in with your own account.".into()
+    } else {
+        format!("{} Sign in with your own account.", crate::dependencies::INSTALL_NOTE)
+    }
 }
 
 fn build_custom_titlebar(s: &CompanionState) -> El {
@@ -1660,10 +1776,11 @@ fn ultra_shortcut(s: &CompanionState, k: &Kit, key: &'static str) -> El {
 }
 
 fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
-    let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(11.)
+    let brand = row().key("sidebar-brand").w_full().h(72.).px(20.).gap(9.)
         .window_drag().items_center()
         .child(crate::art::sidebar_mark(34.))
-        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()));
+        .child(text("BUA Dive").font(inter_style(18., 620.).lh(24.)).color(text_primary()))
+        .child(pill_badge(APP_SHORT_VERSION, text_muted()));
 
     let model = row().key("sidebar-model").w_full().h(56.).px(11.).gap(8.)
         .items_center().radius(10.).hover(bg_hover()).role("button").label("Change model")
@@ -1776,6 +1893,27 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
 
     let ultra_button = ultra_shortcut(s, k, "sidebar-ultra-fast").w_full();
 
+    let feedback_button = row().key("sidebar-feedback").w_full()
+        .h(36.).px(10.).gap(9.).radius(9.).items_center().hover(bg_hover())
+        .role("button").label("Feedback / Complaints")
+        .help("Open the BUA Dive feedback & complaints form in your default browser.")
+        .on_press(|s: &mut CompanionState| {
+            s.menu_open = false;
+            if s.deps.is_some() {
+                if let Err(err) = buadive_cursor::AppCatalog::open_url(FEEDBACK_FORM_URL) {
+                    s.toast = Some(format!("Couldn't open feedback form: {err}"));
+                } else {
+                    s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+                }
+            } else {
+                s.toast = Some("Opened Feedback / Complaints form in your browser.".into());
+            }
+        })
+        .child(icon(&ICON_FEEDBACK, 15.5).color(text_muted()))
+        .child(text("Feedback / Complaints").truncate().font(inter_style(12.5, 500.).lh(16.)).color(text_muted()))
+        .child(el().grow(1.))
+        .child(icon(&ICON_EXTERNAL, 13.).color(text_dim()));
+
     let mut footer = col().w_full().px(12.).pt(8.).pb(12.).gap(5.)
         .border_sides([1., 0., 0., 0.], text_primary().alpha(0.07));
     if crate::updates::ready() {
@@ -1786,7 +1924,7 @@ fn build_sidebar(s: &CompanionState, k: &Kit, blurred: bool) -> El {
                 s.settings_page = 4;
             }).build(k).key("show-updates"));
     }
-    let footer = footer.child(ultra_button).child(shortcut_button).child(model);
+    let footer = footer.child(ultra_button).child(shortcut_button).child(model).child(feedback_button);
 
     let sidebar = if blurred && cfg!(target_os = "macos") {
         col().fill(bg_sidebar().alpha(0.90)).system_material(rune::SystemMaterial::Sidebar)
@@ -2202,6 +2340,23 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
             .build(k)
             .key(format!("{prefix}-{}", p.id));
     }
+    if let Some(old) = p.needs_update() {
+        let label = if prefix == "welcome" {
+            format!("Copy {} update command", kind.short_name())
+        } else {
+            "Copy update command".to_string()
+        };
+        let command = old.update_command.clone();
+        return Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .on_press(move |s: &mut CompanionState| {
+                s.copy_text(&command, "update command");
+                // The welcome screen has no toast.
+                s.connection_note = s.toast.as_ref().map(|t| format!("{t}. Run it in a terminal: {command}"));
+            })
+            .build(k)
+            .key(format!("{prefix}-update-{}", p.id));
+    }
     let installed = p.installed;
     let is_signed_in = p.signed_in == Some(true);
     let verb = if s.connecting.as_ref() == Some(&kind) {
@@ -2228,8 +2383,55 @@ fn provider_button(s: &CompanionState, p: &ProviderStatus, k: &Kit, prefix: &str
         .key(format!("{prefix}-{}", p.id))
 }
 
+fn stt_backend_options(s: &CompanionState, k: &Kit) -> El {
+    let mut choices = row().key("stt-backend").w_full().flex_wrap().gap(6.);
+    for backend in [SttBackend::TinyAsr, SttBackend::ApiKey, SttBackend::Local] {
+        let skin = if backend == s.cfg_snapshot.voice.stt_backend { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        choices = choices.child(Button::new(backend.label())
+            .control_size(ControlSize::Regular).variant(skin)
+            .on_press(move |s: &mut CompanionState| s.choose_stt_backend(backend))
+            .build(k).key(format!("stt-backend-{}", backend.label())));
+    }
+    choices
+}
+
+fn stt_api_key_row(s: &CompanionState, k: &Kit) -> El {
+    let mut providers = row().key("stt-provider").w_full().flex_wrap().gap(6.);
+    for provider in [SttApiProvider::Groq, SttApiProvider::Deepgram] {
+        let skin = if provider == s.cfg_snapshot.voice.stt_api_provider { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
+        providers = providers.child(Button::new(provider.label())
+            .control_size(ControlSize::Regular).variant(skin)
+            .on_press(move |s: &mut CompanionState| s.choose_stt_provider(provider))
+            .build(k).key(format!("stt-provider-{}", provider.label())));
+    }
+    col().w_full().gap(8.)
+        .child(providers)
+        .child(TextInput::new(&s.stt_key_edit)
+            .secure()
+            .width(None)
+            .placeholder("Speech-to-text API key")
+            .on_edit(|s: &mut CompanionState| &mut s.stt_key_edit)
+            .on_blur(|s: &mut CompanionState, _| {
+                s.commit_config(true);
+                if let Some(d) = &s.deps {
+                    d.voice.reload(s.cfg_snapshot.voice.clone());
+                }
+            })
+            .label("Speech API key (stored only on this computer)")
+            .build(k))
+}
+
 fn voice_setup(s: &CompanionState, k: &Kit) -> El {
     let mut panel = col().w_full().gap(12.).items_center();
+    if s.cfg_snapshot.voice.stt_backend != SttBackend::Local {
+        if s.voice_ui.ready {
+            return panel.child(field_label(&format!("{} is ready. Nothing to download.", s.voice_ui.backend_label)));
+        }
+        if let Some(error) = &s.voice_ui.last_error {
+            return panel.child(text(error.clone()).w_full().max_w(440.).wrap().color(warning_color()));
+        }
+        return panel.child(field_label("Checking speech recognition…"));
+    }
     let model = s.speech_model.label();
     if let Some(p) = s.installing {
         return panel.child(field_label(&format!("Installing {model}  ·  {p}%")))
@@ -2798,7 +3000,8 @@ fn model_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
             .child(if s.cfg_snapshot.provider.is_byok() {
                 build_byok_config_section(s, k, stack)
             } else if let Some(p) = active_provider {
-                let note = s.connection_note.as_deref().unwrap_or_else(|| {
+                let update = p.needs_update().map(|old| old.message(p.kind.short_name()));
+                let note = s.connection_note.as_deref().or(update.as_deref()).unwrap_or_else(|| {
                     if p.signed_in == Some(true) { p.account_email.as_deref().unwrap_or("Signed in on this computer") }
                     else if p.signed_in == Some(false) { "Sign in to connect your account." }
                     else if p.installed { "Manage access in the provider window." }
@@ -2901,6 +3104,8 @@ fn provider_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     for p in &s.providers {
         let (status, color) = if p.kind.is_byok() {
             ("Built in", text_muted())
+        } else if p.needs_update().is_some() {
+            ("Outdated", warning_color())
         } else if p.signed_in == Some(true) {
             ("Signed in", success_color())
         } else if p.installed {
@@ -3008,9 +3213,31 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     })
     .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Cohere Transcribe 2 Nano is the main model. Speech is transcribed locally on this computer."))
-            .child(speech_options(s, k, "seg-speech-model", stack))
+            .child(field_label("Telegram TinyASR is built in — no model download. Or use your own Groq / Deepgram speech API key, also with nothing to download."))
+            .child(stt_backend_options(s, k))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::ApiKey).then(|| stt_api_key_row(s, k)))
+            .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| {
+                col().w_full().gap(12.)
+                    .child(field_label("Downloadable local models. Speech is transcribed on this computer."))
+                    .child(speech_options(s, k, "seg-speech-model", stack))
+            }))
             .child(legacy_speech)
+            .children((s.speech_model == SpeechModel::ParakeetUltra).then(|| {
+                toggle_row(
+                    "Romanian speech (Română)",
+                    "Write what you say with Romanian letters. Turn off for languages other than Romanian and English.",
+                    s.cfg_snapshot.voice.romanian_speech,
+                    "sw-romanian-speech",
+                    |s: &mut CompanionState| {
+                        s.cfg_snapshot.voice.romanian_speech = !s.cfg_snapshot.voice.romanian_speech;
+                        s.commit_config(true);
+                        if let Some(ref deps) = s.deps {
+                            deps.voice.reload(s.cfg_snapshot.voice.clone());
+                        }
+                    },
+                    k,
+                )
+            }))
             .children((s.speech_model == SpeechModel::Cohere2Nano).then(|| {
                 toggle_row(
                     "Vietnamese speech (Tiếng Việt)",
@@ -3349,6 +3576,20 @@ fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ),
     );
     let other = section_card("Voice and memory", col().w_full().gap(10.)
+            .children(cfg!(windows).then(|| toggle_row(
+                "Unfiltered microphone",
+                "Skips the noise removal of the audio driver, which can cut the first sounds of words.",
+                s.cfg_snapshot.voice.raw_microphone,
+                "sw-raw-mic",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.voice.raw_microphone = !s.cfg_snapshot.voice.raw_microphone;
+                    s.commit_config(true);
+                    if let Some(ref deps) = s.deps {
+                        deps.voice.reload(s.cfg_snapshot.voice.clone());
+                    }
+                },
+                k,
+            )))
             .child(toggle_row(
                 "Context speech correction",
                 "Normalize app & channel names from screen context without changing dictated text.",
@@ -3699,6 +3940,18 @@ fn short_model(m: &str) -> String {
     m.replace("gemini-4-", "").replace("gemini-", "")
 }
 
+/// 1-click base URLs for the OpenAI-compatible BYOK provider. An empty URL means api.openai.com.
+const OPENAI_BYOK_PRESETS: &[(&str, &str)] = &[
+    ("OpenAI", ""),
+    ("Groq (Fast)", "https://api.groq.com/openai/v1"),
+    ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
+    ("Fireworks", "https://api.fireworks.ai/inference/v1"),
+    ("OpenRouter", "https://openrouter.ai/api/v1"),
+    ("AI/ML API", "https://api.aimlapi.com/v1"),
+    ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
+    ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
+];
+
 /// Inline BYOK API Key + Custom endpoint + live "Test API" card rendered right inside
 /// the OpenAI / Anthropic / Gemini provider area in Settings → Model.
 fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
@@ -3832,15 +4085,7 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
         .child(if kind == ProviderKind::OpenAiByok {
             let mut presets = row().w_full().flex_wrap().gap(6.0).items_center();
             presets = presets.child(field_label("Presets"));
-            for (label, url) in [
-                ("OpenAI", ""),
-                ("Groq (Fast)", "https://api.groq.com/openai/v1"),
-                ("Cerebras (Fast)", "https://api.cerebras.ai/v1"),
-                ("Fireworks", "https://api.fireworks.ai/inference/v1"),
-                ("OpenRouter", "https://openrouter.ai/api/v1"),
-                ("Ollama (Local)", "http://127.0.0.1:11434/v1"),
-                ("LM Studio (Local)", "http://127.0.0.1:1234/v1"),
-            ] {
+            for &(label, url) in OPENAI_BYOK_PRESETS {
                 let active = s.openai_url_edit.text.trim().eq_ignore_ascii_case(url);
                 let target_url = url.to_string();
                 presets = presets.child(
@@ -3864,6 +4109,19 @@ fn build_byok_config_section(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 );
             }
             presets
+        } else if kind == ProviderKind::GeminiByok {
+            toggle_row(
+                "Free Gemini key",
+                "Sends fewer requests by waiting for the end of your sentence, and asks another free model when one is at its limit. With Flash-Lite selected, Helium draws and plans complex tasks.",
+                s.cfg_snapshot.api().gemini_free_key,
+                "sw-gemini-free-key",
+                |s: &mut CompanionState| {
+                    let api = s.cfg_snapshot.api_mut();
+                    api.gemini_free_key = !api.gemini_free_key;
+                    s.commit_config(true);
+                },
+                k,
+            )
         } else {
             row()
         })
@@ -4065,15 +4323,22 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             ready_deps.runtime.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
+                    let (tx, outdated) = tokio::sync::oneshot::channel();
+                    auth_handle.update(move |s, _| {
+                        s.recheck_outdated();
+                        let _ = tx.send(s.selected_outdated());
+                    });
+                    // Only the recheck above may probe a CLI that is known to be outdated.
+                    if outdated.await.unwrap_or(true) { continue; }
                     let kind = ProviderKind::Antigravity;
                     let cfg = auth_deps.config.read().clone();
                     if cfg.provider != kind || auth_deps.harness.status().running { continue; }
                     let id = cfg.account_id(&kind);
-                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false).await;
+                    let fresh = buadive_providers::discovery::discover_provider(kind.clone(), false, None).await;
                     if fresh.signed_in.is_none() { continue; }
                     auth_handle.update(move |s, _| {
                         if s.connecting.is_some() || s.live_status.running || s.cfg_snapshot.provider != kind
-                            || s.cfg_snapshot.account_id(&kind) != id { return; }
+                            || s.cfg_snapshot.account_id(&kind) != id || s.selected_outdated() { return; }
                         let Some(old) = s.providers.iter_mut().find(|p| p.kind == kind) else { return };
                         if old.signed_in == fresh.signed_in && old.account_email == fresh.account_email {return;}
                         *old = fresh;
@@ -4091,16 +4356,17 @@ pub fn run_rune_companion(deps: Arc<AppDeps>) {
             let probe_handle = ready_handle.clone();
             let probe_deps = Arc::clone(&ready_deps);
             probe_deps.runtime.spawn(async move {
-                let quick = probe_all_providers(false).await;
+                let quick = probe_all_providers(false, &[]).await;
+                let last = quick.clone();
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = quick;
+                    s.set_providers(quick);
                     s.discovering_providers = false;
                 });
-                let live = probe_all_providers(true).await;
+                let live = probe_all_providers(true, &last).await;
                 probe_handle.update(move |s, _| {
                     if s.discovery_version != 0 { return; }
-                    s.providers = live;
+                    s.set_providers(live);
                 });
             });
 
@@ -4203,6 +4469,26 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
         "fresh" => {
             state.setup_page = Some(2);
             for p in &mut state.providers {p.installed = false; p.signed_in = None;}
+        }
+        "outdated" | "outdated-model" | "outdated-providers" => {
+            for p in state.providers.iter_mut().filter(|p| p.kind != ProviderKind::Claude) {
+                let (installed, required, update_command) = if p.kind == ProviderKind::Codex {
+                    ("0.1.2504161551", "0.100.0", "npm install -g --prefix /Users/you/.npm-global @openai/codex@latest")
+                } else {
+                    ("1.5.10", "1.5.28", "/Users/you/.gemini/bin/agy update")
+                };
+                p.signed_in = None;
+                p.outdated = Some(buadive_providers::OutdatedCli {
+                    installed: installed.into(), required: required.into(), update_command: update_command.into(),
+                });
+            }
+            if screen == "outdated" {
+                state.setup_page = Some(2);
+            } else {
+                state.tab = ActiveTab::Models;
+                state.settings_page = if screen == "outdated-model" { 0 } else { 3 };
+                state.cfg_snapshot.provider = ProviderKind::Codex;
+            }
         }
         "home" => {
             state.runs.clear();
@@ -4368,6 +4654,72 @@ mod tests {
             state
         })
         .headless_runtime((1140.0, 720.0), rune::Env::new(true, 1.0))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_warning_and_prewarming_wait_for_a_supported_version() {
+        use std::os::unix::fs::PermissionsExt;
+        const ROOT: &str = "BUADIVE_RECHECK_TEST";
+        let Some(root) = std::env::var_os(ROOT).map(std::path::PathBuf::from) else {
+            // Use a new process so no other tests inherit the fixture PATH.
+            let root = std::env::temp_dir().join(format!("buadive-recheck-{}", buadive_core::Uuid::new_v4()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "companion::tests::update_warning_and_prewarming_wait_for_a_supported_version"])
+                .env("PATH", format!("{}:/usr/bin:/bin", root.display())).env("HOME", &root).env(ROOT, &root)
+                .status().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        };
+        let (cli, version, calls) = (root.join("codex"), root.join("version"), root.join("calls"));
+        std::fs::write(&cli, format!("#!/bin/sh\necho \"$*\" >> '{}'\ncat '{}'\n", calls.display(), version.display())).unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut state = CompanionState::preview_demo();
+        state.cfg_snapshot.provider = ProviderKind::Codex;
+        // Returns whether prewarming resumed, whether it is blocked, and what the CLI was asked.
+        let mut step = |output: &str| {
+            std::fs::write(&version, output).unwrap();
+            let _ = std::fs::remove_file(&calls);
+            let codex = state.providers.iter().find(|p| p.kind == ProviderKind::Codex).unwrap();
+            let fresh = rt.block_on(buadive_providers::discover_provider(ProviderKind::Codex, false, codex.outdated.clone()));
+            let resumed = state.apply_recheck(fresh);
+            (resumed, state.selected_outdated(), std::fs::read_to_string(&calls).unwrap())
+        };
+        assert_eq!(step("codex-cli 0.99.0"), (false, true, "--version\n".into()));
+        assert_eq!(step("updating"), (false, true, "--version\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (true, false, "--version\nlogin status\n".into()));
+        assert_eq!(step("codex-cli 0.180.0"), (false, false, "--version\nlogin status\n".into()));
+    }
+
+    #[test]
+    fn aimlapi_preset_sets_only_the_openai_byok_endpoint() {
+        let url = OPENAI_BYOK_PRESETS.iter().find(|(label, _)| *label == "AI/ML API").unwrap().1;
+        let parsed = reqwest::Url::parse(url).unwrap();
+        assert_eq!(parsed.scheme(), "https");
+        assert_eq!(parsed.host_str(), Some("api.aimlapi.com"));
+        assert_eq!(parsed.path(), "/v1");
+
+        let mut state = CompanionState::preview_demo();
+        state.tab = ActiveTab::Models;
+        state.settings_page = 0;
+        state.cfg_snapshot.provider = ProviderKind::OpenAiByok;
+        state.model_edit = TextEdit::new("openai/gpt-4.1-mini");
+        state.openai_key_edit = TextEdit::new("test-key");
+        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        rt.frame(0.);
+        assert_eq!(rt.state.cfg_snapshot.byok.openai_base_url, "");
+
+        rt.click("byok-preset-AI/ML API");
+        rt.frame(0.1);
+        let cfg = &rt.state.cfg_snapshot;
+        assert_eq!(cfg.byok.openai_base_url, "https://api.aimlapi.com/v1");
+        assert_eq!(cfg.byok.openai_api_key, "test-key");
+        assert_eq!(cfg.model, "openai/gpt-4.1-mini");
+        assert_eq!(cfg.provider, ProviderKind::OpenAiByok);
     }
 
     #[test]
@@ -4603,5 +4955,23 @@ mod tests {
         let mut response = CloseResponse::Defer;
         rt.update(|s, tx| response = handle_close_request(s, tx));
         assert_eq!(response, CloseResponse::Close);
+    }
+
+    #[test]
+    fn sidebar_shows_v5_brand_and_feedback_button_below_model_selection() {
+        assert_eq!(APP_SHORT_VERSION, "v5.0");
+        assert_eq!(FEEDBACK_FORM_URL, "https://forms.gle/5bHhbgA2NSRwJCUM9");
+        let mut rt = preview_runtime(CompanionState::preview_demo(), (1140., 720.), 1.);
+        rt.frame(0.);
+        let elements = rt.elements();
+        let rect = |key| elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let model_r = rect("sidebar-model");
+        let fb_r = rect("sidebar-feedback");
+        assert!(
+            fb_r[1] >= model_r[1] + model_r[3],
+            "feedback button ({fb_r:?}) must sit below model selector ({model_r:?})"
+        );
+        rt.click("sidebar-feedback");
+        assert!(rt.state.toast.as_deref().is_some_and(|t| t.contains("Feedback / Complaints")));
     }
 }

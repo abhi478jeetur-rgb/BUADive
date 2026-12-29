@@ -6,6 +6,7 @@ pub mod memory;
 pub mod network;
 pub mod paths;
 pub mod arabic;
+pub mod romanian;
 pub mod russian;
 pub mod steer;
 pub mod trace;
@@ -15,7 +16,7 @@ pub use app_notes::{sanitize_note_line, AppNoteEntry, AppNotesStore};
 pub use config::{
     default_excluded_apps, find_moonshine_medium, is_excluded_app, moonshine_medium_installed,
     AppConfig, ByokConfig, Dive4ExperimentsConfig, HotkeyConfig, NotchMode, ProviderKind,
-    ReasoningEffort, SpeechModel, VoiceConfig, VoiceFeedbackMode,
+    ReasoningEffort, SpeechModel, SttApiProvider, SttBackend, VoiceConfig, VoiceFeedbackMode,
 };
 pub use memory::{MemoryHit, MemoryStore, RecentVisit};
 pub use network::{
@@ -31,11 +32,12 @@ pub use trace::{
 
 pub use uuid::Uuid;
 
-/// The English phrase the local matchers know for a Russian, Arabic or Indonesian one.
+/// The English phrase the local matchers know for a Russian, Arabic, Indonesian or Romanian one.
 pub fn to_english(raw: &str) -> Option<String> {
     russian::interpret(raw)
         .or_else(|| arabic::interpret(raw))
         .or_else(|| indonesian::command(raw).map(Into::into))
+        .or_else(|| romanian::interpret(raw))
 }
 
 #[cfg(target_os = "linux")]
