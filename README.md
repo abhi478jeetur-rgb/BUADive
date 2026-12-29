@@ -24,6 +24,21 @@ Say **“Open YouTube and find a Rust tutorial.”** By the time you reach “an
 
 Press **Alt+Shift+Space** to talk, or type in the companion app. **Esc** or the square on the notch stops the run.
 
+## Kaise chalaye — teen raaste
+
+1. **Roz ka kaam / apne laptop par (sabse tez):** repo me `run-dev.bat`
+   double-click karo. Setup EXE nahi banta, app seedha code se chalta hai.
+   Pehli baar compile me kuchh minute lagenge; uske baad sirf badla hua
+   hissa banta hai, isliye app jaldi khulta hai. Iske liye Rust chahiye
+   (https://rustup.rs) — na ho to script khud bata deta hai.
+2. **Bina install chalana ho:** release se `BUA-Dive-Portable.zip` lo,
+   unzip karo, `BUA-Dive.exe` chalao. Kuchh install nahi hota.
+3. **Dusron ko dena ho:** `BUA-Dive-Setup.exe` do — ye sahi tareeke se
+   install karta hai.
+
+Speech ke liye local model download nahi karna padta: TinyASR English pack
+app ke andar band hai, ya Settings me Groq/Deepgram API key de sakte ho.
+
 ## Bring your own subscription
 
 Already signed in to a supported CLI? Choose it under **Settings → Providers** and use the model access you already have. BUA Dive connects to **ChatGPT via Codex, Claude Code, Antigravity, Cursor, OpenCode, Grok, Kiro and Pi**. You can switch providers without buying a separate BUA Dive plan.
