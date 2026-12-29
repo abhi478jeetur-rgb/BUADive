@@ -163,14 +163,23 @@ fn download_gz(url: &str, path: &Path) -> Result<()> {
     if path.is_file() {
         return Ok(());
     }
-    let bytes = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(300))
+    let url_owned = url.to_string();
+    let bytes = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
         .build()?
-        .get(url)
-        .send()
-        .with_context(|| format!("downloading {url}"))?
-        .error_for_status()?
-        .bytes()?;
+        .block_on(async move {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(300))
+                .build()?
+                .get(&url_owned)
+                .send()
+                .await
+                .with_context(|| format!("downloading {url_owned}"))?
+                .error_for_status()?
+                .bytes()
+                .await
+                .map_err(anyhow::Error::from)
+        })?;
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(&bytes[..]).read_to_end(&mut out)?;
     let tmp = path.with_extension("part");
@@ -410,56 +419,69 @@ impl ApiEngine {
 
     fn transcribe(&self, pcm: &[f32]) -> Result<String> {
         let wav = wav_16k_mono(pcm);
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()?;
-        match self.provider {
-            SttApiProvider::Groq => {
-                let part = reqwest::blocking::multipart::Part::bytes(wav)
-                    .file_name("speech.wav")
-                    .mime_str("audio/wav")?;
-                let form = reqwest::blocking::multipart::Form::new()
-                    .part("file", part)
-                    .text("model", "whisper-large-v3-turbo")
-                    .text("language", self.language.clone())
-                    .text("response_format", "json");
-                let resp = client
-                    .post("https://api.groq.com/openai/v1/audio/transcriptions")
-                    .bearer_auth(&self.api_key)
-                    .multipart(form)
-                    .send()
-                    .context("Groq speech request failed")?;
-                let status = resp.status();
-                let body: serde_json::Value = resp.json().context("Groq speech reply was not JSON")?;
-                if !status.is_success() {
-                    return Err(anyhow!("Groq speech API returned {status}"));
+        let provider = self.provider;
+        let api_key = self.api_key.clone();
+        let language = self.language.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(30))
+                    .build()?;
+                match provider {
+                    SttApiProvider::Groq => {
+                        let boundary = "buadive-stt-boundary-7f3a";
+                        let mut body = Vec::new();
+                        let field = |body: &mut Vec<u8>, name: &str, value: &str| {
+                            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+                        };
+                        field(&mut body, "model", "whisper-large-v3-turbo");
+                        field(&mut body, "language", &language);
+                        field(&mut body, "response_format", "json");
+                        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+                        body.extend_from_slice(&wav);
+                        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                        let resp = client
+                            .post("https://api.groq.com/openai/v1/audio/transcriptions")
+                            .bearer_auth(&api_key)
+                            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(body)
+                            .send()
+                            .await
+                            .context("Groq speech request failed")?;
+                        let status = resp.status();
+                        let body: serde_json::Value = resp.json().await.context("Groq speech reply was not JSON")?;
+                        if !status.is_success() {
+                            return Err(anyhow!("Groq speech API returned {status}"));
+                        }
+                        Ok(body.get("text").and_then(|v| v.as_str()).unwrap_or_default().to_string())
+                    }
+                    SttApiProvider::Deepgram => {
+                        let url = format!(
+                            "https://api.deepgram.com/v1/listen?model=nova-3&language={language}&smart_format=true"
+                        );
+                        let resp = client
+                            .post(url)
+                            .header("Authorization", format!("Token {api_key}"))
+                            .header("Content-Type", "audio/wav")
+                            .body(wav)
+                            .send()
+                            .await
+                            .context("Deepgram speech request failed")?;
+                        let status = resp.status();
+                        let body: serde_json::Value = resp.json().await.context("Deepgram speech reply was not JSON")?;
+                        if !status.is_success() {
+                            return Err(anyhow!("Deepgram speech API returned {status}"));
+                        }
+                        Ok(body
+                            .pointer("/results/channels/0/alternatives/0/transcript")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string())
+                    }
                 }
-                Ok(body.get("text").and_then(|v| v.as_str()).unwrap_or_default().to_string())
-            }
-            SttApiProvider::Deepgram => {
-                let url = format!(
-                    "https://api.deepgram.com/v1/listen?model=nova-3&language={}&smart_format=true",
-                    self.language
-                );
-                let resp = client
-                    .post(url)
-                    .header("Authorization", format!("Token {}", self.api_key))
-                    .header("Content-Type", "audio/wav")
-                    .body(wav)
-                    .send()
-                    .context("Deepgram speech request failed")?;
-                let status = resp.status();
-                let body: serde_json::Value = resp.json().context("Deepgram speech reply was not JSON")?;
-                if !status.is_success() {
-                    return Err(anyhow!("Deepgram speech API returned {status}"));
-                }
-                Ok(body
-                    .pointer("/results/channels/0/alternatives/0/transcript")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string())
-            }
-        }
+            })
     }
 }
 
