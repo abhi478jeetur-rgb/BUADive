@@ -2397,7 +2397,7 @@ fn stt_backend_options(s: &CompanionState, k: &Kit) -> El {
 
 fn stt_api_key_row(s: &CompanionState, k: &Kit) -> El {
     let mut providers = row().key("stt-provider").w_full().flex_wrap().gap(6.);
-    for provider in [SttApiProvider::Groq, SttApiProvider::Deepgram] {
+    for provider in [SttApiProvider::Groq, SttApiProvider::Deepgram, SttApiProvider::Sarvam] {
         let skin = if provider == s.cfg_snapshot.voice.stt_api_provider { ButtonVariant::Contrast } else { ButtonVariant::Neutral };
         providers = providers.child(Button::new(provider.label())
             .control_size(ControlSize::Regular).variant(skin)
@@ -3213,7 +3213,7 @@ fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays: &mut Vec<E
     })
     .build(k, overlays);
     let voice_card = section_card("Speech recognition", col().w_full().gap(12.)
-            .child(field_label("Telegram TinyASR is built in — no model download. Or use your own Groq / Deepgram speech API key, also with nothing to download."))
+            .child(field_label("Telegram TinyASR is built in — no model download. Or use your own Groq / Deepgram / Sarvam speech API key, also with nothing to download."))
             .child(stt_backend_options(s, k))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::ApiKey).then(|| stt_api_key_row(s, k)))
             .children((s.cfg_snapshot.voice.stt_backend == SttBackend::Local).then(|| {

@@ -37,7 +37,7 @@ Press **Alt+Shift+Space** to talk, or type in the companion app. **Esc** or the 
    install karta hai.
 
 Speech ke liye local model download nahi karna padta: TinyASR English pack
-app ke andar band hai, ya Settings me Groq/Deepgram API key de sakte ho.
+app ke andar band hai, ya Settings me Groq/Deepgram/Sarvam API key de sakte ho (Hindi ke liye Sarvam sabse achha).
 
 ## Bring your own subscription
 
@@ -300,8 +300,8 @@ chosen in **Settings → Speech recognition**:
    `stt_language` set to `hi` in the config) is fetched once,
    automatically, on first use. TinyASR is GPL-3.0-or-later; see
    https://github.com/dkaraush/tinyasr and TelegramMessenger/TinyASR.
-2. **Speech API key.** Paste your own Groq Whisper or Deepgram key in
-   Settings. Each utterance is sent to that provider; nothing is
+2. **Speech API key.** Paste your own Groq Whisper, Deepgram, or Sarvam key in
+   Settings. Sarvam Saaras is the strongest route for Hindi/Hinglish (codemix mode, hi-IN). Each utterance is sent to that provider; nothing is
    downloaded and no speech model runs on this computer. The key is
    stored only in the local config file and is never logged.
 

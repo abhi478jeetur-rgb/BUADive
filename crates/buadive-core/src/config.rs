@@ -275,7 +275,7 @@ impl SttBackend {
     pub fn label(self) -> &'static str {
         match self {
             SttBackend::TinyAsr => "Telegram TinyASR (built in)",
-            SttBackend::ApiKey => "Speech API key (Groq / Deepgram)",
+            SttBackend::ApiKey => "Speech API key (Groq / Deepgram / Sarvam)",
             SttBackend::Local => "Local model (download)",
         }
     }
@@ -288,6 +288,8 @@ pub enum SttApiProvider {
     #[default]
     Groq,
     Deepgram,
+    /// Sarvam AI Saaras — strongest for Hindi and Hinglish.
+    Sarvam,
 }
 
 impl SttApiProvider {
@@ -295,6 +297,7 @@ impl SttApiProvider {
         match self {
             SttApiProvider::Groq => "Groq Whisper",
             SttApiProvider::Deepgram => "Deepgram",
+            SttApiProvider::Sarvam => "Sarvam (Hindi)",
         }
     }
 }

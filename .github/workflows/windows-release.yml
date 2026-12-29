@@ -56,7 +56,7 @@ jobs:
           Install karne ki zaroorat nahi. Is folder ko kahin bhi rakho aur
           BUA-Dive.exe double-click karo. TinyASR English pack app ke andar
           band hai, alag se kuchh download nahi karna.
-          Speech ke liye Settings me Groq/Deepgram API key bhi de sakte ho.
+          Speech ke liye Settings me Groq/Deepgram/Sarvam API key bhi de sakte ho (Hindi: Sarvam).
           '@ | Set-Content "$dir/README.txt"
           Compress-Archive -Path target/release/portable/BUA-Dive -DestinationPath target/release/BUA-Dive-Portable.zip -Force
           Get-Item target/release/BUA-Dive-Portable.zip | Select-Object Name, Length

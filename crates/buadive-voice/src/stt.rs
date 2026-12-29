@@ -4,7 +4,8 @@
 //! - TinyAsr: Telegram's TinyASR. The English pack and its library ship
 //!   inside the app (see build.rs); another language pack is fetched
 //!   once, automatically, on first use. Nothing for the user to install.
-//! - ApiKey: each utterance goes to Groq Whisper or Deepgram with the
+//! - ApiKey: each utterance goes to Groq Whisper, Deepgram, or Sarvam
+//!   Saaras (best for Hindi/Hinglish) with the
 //!   user's own key. No model on this computer at all.
 //! The older downloadable local models stay available as `Local`.
 
@@ -371,7 +372,7 @@ impl ApiEngine {
         let key = cfg.stt_api_key.trim().to_string();
         if key.is_empty() {
             return Err(anyhow!(
-                "No speech-to-text API key yet. Add a Groq or Deepgram key in Settings, or switch back to Telegram TinyASR."
+                "No speech-to-text API key yet. Add a Groq, Deepgram, or Sarvam key in Settings, or switch back to Telegram TinyASR."
             ));
         }
         Ok(Self {
@@ -422,6 +423,12 @@ impl ApiEngine {
 
     fn transcribe(&self, pcm: &[f32]) -> Result<String> {
         let wav = wav_16k_mono(pcm);
+        let pcm_len = pcm.len();
+        let wav_tail = if pcm_len > 29 * 16_000 {
+            wav_16k_mono(&pcm[pcm_len - 29 * 16_000..])
+        } else {
+            Vec::new()
+        };
         let provider = self.provider;
         let api_key = self.api_key.clone();
         let language = self.language.clone();
@@ -483,8 +490,52 @@ impl ApiEngine {
                             .unwrap_or_default()
                             .to_string())
                     }
+                    SttApiProvider::Sarvam => {
+                        // Sarvam Saaras: strongest Hindi/Hinglish route.
+                        // REST cap is 30s per request, so send at most the
+                        // last 29 seconds; partials already ran every 2.5s.
+                        let max = 29 * 16_000;
+                        let tail = if pcm_len > max { &wav_tail } else { &wav };
+                        let language_code = sarvam_language_code(&language);
+                        let boundary = "buadive-stt-boundary-7f3a";
+                        let mut body = Vec::new();
+                        let field = |body: &mut Vec<u8>, name: &str, value: &str| {
+                            body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+                        };
+                        field(&mut body, "model", "saaras:v4");
+                        field(&mut body, "mode", "codemix");
+                        field(&mut body, "language_code", &language_code);
+                        body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+                        body.extend_from_slice(tail);
+                        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                        let resp = client
+                            .post("https://api.sarvam.ai/speech-to-text")
+                            .header("api-subscription-key", &api_key)
+                            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                            .body(body)
+                            .send()
+                            .await
+                            .context("Sarvam speech request failed")?;
+                        let status = resp.status();
+                        let body: serde_json::Value = resp.json().await.context("Sarvam speech reply was not JSON")?;
+                        if !status.is_success() {
+                            return Err(anyhow!("Sarvam speech API returned {status}"));
+                        }
+                        Ok(body.get("transcript").and_then(|v| v.as_str()).unwrap_or_default().to_string())
+                    }
                 }
             })
+    }
+}
+
+
+/// Sarvam wants BCP-47 codes (hi-IN, en-IN); config stores short codes.
+fn sarvam_language_code(language: &str) -> String {
+    match language.trim().to_ascii_lowercase().as_str() {
+        "hi" => "hi-IN".into(),
+        "en" => "en-IN".into(),
+        other if other.contains('-') => other.to_string(),
+        _ => "unknown".into(),
     }
 }
 
@@ -521,6 +572,15 @@ mod tests {
         assert_eq!(&wav[0..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16_000);
         assert_eq!(wav.len(), 44 + 32_000);
+    }
+
+
+    #[test]
+    fn sarvam_language_codes() {
+        assert_eq!(sarvam_language_code("hi"), "hi-IN");
+        assert_eq!(sarvam_language_code("en"), "en-IN");
+        assert_eq!(sarvam_language_code("hi-IN"), "hi-in");
+        assert_eq!(sarvam_language_code(""), "unknown");
     }
 
     #[test]
