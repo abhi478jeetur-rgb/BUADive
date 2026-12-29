@@ -7,6 +7,7 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/stt-no-download'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,14 +25,13 @@ jobs:
           if ($pack -ne '5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53') { throw "TinyASR pack SHA mismatch: $pack" }
           $vad = (Get-FileHash "$dir/silero_vad.onnx.gz" -Algorithm SHA256).Hash.ToLower()
           if ($vad -ne '4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13') { throw "TinyASR VAD SHA mismatch: $vad" }
-          $src = Join-Path $env:RUNNER_TEMP 'tinyasr-src'
-          git clone https://github.com/dkaraush/tinyasr.git $src
-          git -C $src checkout 39021c5372df3d311c9968583c60331e03ab097b
-          Push-Location $src
+          git clone https://github.com/dkaraush/tinyasr.git tinyasr-src
+          git -C tinyasr-src checkout 39021c5372df3d311c9968583c60331e03ab097b
+          Push-Location tinyasr-src
           cargo rustc --release --lib --crate-type cdylib --features c-api
           if ($LASTEXITCODE -ne 0) { throw 'TinyASR library build failed' }
           Pop-Location
-          $dll = Get-ChildItem "$src/target/release" -Filter *.dll | Select-Object -First 1
+          $dll = Get-ChildItem tinyasr-src/target/release -Filter *.dll | Select-Object -First 1
           if (-not $dll) { throw 'tinyasr.dll not produced' }
           Copy-Item $dll.FullName "$dir/tinyasr.dll"
           "BUADIVE_TINYASR_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -44,12 +44,29 @@ jobs:
           $version = (./target/release/BUA-Dive-Setup.exe --version).Split(' ')[1]
           if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable version' }
           Set-Content -LiteralPath target/release/tag.txt -Value "v$version"
+      - name: Make the portable zip (no install, unzip and run)
+        shell: pwsh
+        run: |
+          $dir = 'target/release/portable/BUA-Dive'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Copy-Item target/release/buadive.exe "$dir/BUA-Dive.exe"
+          @'
+          BUA Dive portable
+          =================
+          Install karne ki zaroorat nahi. Is folder ko kahin bhi rakho aur
+          BUA-Dive.exe double-click karo. TinyASR English pack app ke andar
+          band hai, alag se kuchh download nahi karna.
+          Speech ke liye Settings me Groq/Deepgram API key bhi de sakte ho.
+          '@ | Set-Content "$dir/README.txt"
+          Compress-Archive -Path target/release/portable/BUA-Dive -DestinationPath target/release/BUA-Dive-Portable.zip -Force
+          Get-Item target/release/BUA-Dive-Portable.zip | Select-Object Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: windows-setup
           if-no-files-found: error
           path: |
             target/release/BUA-Dive-Setup.exe
+            target/release/BUA-Dive-Portable.zip
             target/release/tag.txt
 
   publish:
@@ -69,4 +86,4 @@ jobs:
           $tag = Get-Content -LiteralPath tag.txt -Raw
           $tag = $tag.Trim()
           if ($tag -notmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid tag' }
-          gh release create $tag ./BUA-Dive-Setup.exe --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "BUA Dive $tag" --generate-notes
+          gh release create $tag ./BUA-Dive-Setup.exe ./BUA-Dive-Portable.zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "BUA Dive $tag" --generate-notes
