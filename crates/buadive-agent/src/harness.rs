@@ -611,6 +611,8 @@ impl AgentHarness {
         let mut parse_failures = 0;
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
+        let mut reminded_annotate = false;
+        let mut task_created_at = Instant::now();
         let mut last_action_report = String::new();
         let mut retargeted_scroll = None;
         let mut last_tool_sig = String::new();
@@ -785,7 +787,10 @@ impl AgentHarness {
                 let mut restore = None;
                 if let Change::Interrupt(next) | Change::Replace(next) = &change {
                     if next.is_final {
-                        pending.retain(|old| !agenda::retires_game(&old.input.text, &next.text));
+                        pending.retain(|old| {
+                            !agenda::retires_game(&old.input.text, &next.text)
+                                && !agenda::retires_closed_app(&old.input.text, &next.text)
+                        });
                     }
                 }
                 match change {
@@ -827,7 +832,11 @@ impl AgentHarness {
                                 log("Retired stopped game", &old.input.text);
                                 continue;
                             }
-                            if old.paused_at.elapsed() > Duration::from_secs(60)
+                            if agenda::retires_closed_app(&old.input.text, &input.text) {
+                                log("Retired closed-app paused task", &old.input.text);
+                                continue;
+                            }
+                            if old.created_at.elapsed() > Duration::from_secs(35)
                                 || agenda::is_ephemeral_paused_goal(&old.input.text)
                             {
                                 log("Retired stale paused task", &old.input.text);
@@ -858,13 +867,20 @@ impl AgentHarness {
                         restore = Some(old);
                     }
                     Change::Interrupt(next) => {
-                        // D4.2: Never stash a destructive/delete instruction onto the paused stack
-                        // so an unrelated navigation can never silently resurrect a delete later!
-                        if last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
+                        // D4.2: Never stash a destructive, completed, closed-app, or stale task onto the paused stack!
+                        if agenda::clears_pending_on_replace(&next.text) {
+                            for old in pending.drain(..) {
+                                log("Retired abandoned paused task", &old.input.text);
+                            }
+                        } else if last_snap.as_ref().is_some_and(|s| crate::local::navigation_reached(&input.text, s)) {
                             log("Retired completed navigation", &input.text);
+                        } else if agenda::retires_closed_app(&input.text, &next.text) {
+                            log("Retired closed-app task before detour", &input.text);
                         } else if agenda::is_destructive_goal(&input.text) {
                             log("Dropped destructive goal before detour (never auto-resumed)", &input.text);
-                        } else if agenda::is_ephemeral_paused_goal(&input.text) {
+                        } else if agenda::is_ephemeral_paused_goal(&input.text)
+                            || task_created_at.elapsed() > Duration::from_secs(35)
+                        {
                             log("Dropped ephemeral task before detour", &input.text);
                         } else {
                             log("Paused task", &input.text);
@@ -875,15 +891,16 @@ impl AgentHarness {
                                 last_result: std::mem::take(&mut last_action_report),
                                 window: last_snap.as_ref().map(|s| s.window.clone()),
                                 verify: needs_visual_verify, passes: verify_passes, round,
-                                paused_at: Instant::now(),
+                                created_at: task_created_at,
                             });
-                            // Keep at most 2 paused tasks so stale 4-minute-old goals never resurface
-                            if pending.len() > 2 {
+                            // Keep at most 1 paused task so multi-deep zombie stacks never resurface!
+                            while pending.len() > 1 {
                                 pending.remove(0);
                             }
                         }
                         // Switching to an explicit detour invalidates inherited edit/send bindings!
                         task_record.reset_for_unrelated_task(&next);
+                        task_created_at = Instant::now();
                         input = next;
                     }
                     Change::Replace(next) => {
@@ -897,8 +914,9 @@ impl AgentHarness {
                                 }
                             } else {
                                 pending.retain(|old| {
-                                    let keep = old.paused_at.elapsed() <= Duration::from_secs(45)
-                                        && !agenda::is_ephemeral_paused_goal(&old.input.text);
+                                    let keep = old.created_at.elapsed() <= Duration::from_secs(35)
+                                        && !agenda::is_ephemeral_paused_goal(&old.input.text)
+                                        && !agenda::retires_closed_app(&old.input.text, &next.text);
                                     if !keep {
                                         log("Retired stale paused task", &old.input.text);
                                     }
@@ -911,6 +929,7 @@ impl AgentHarness {
                         } else {
                             task_record.reset_for_unrelated_task(&next);
                         }
+                        task_created_at = Instant::now();
                         input = next;
                     }
                 }
@@ -920,6 +939,7 @@ impl AgentHarness {
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
+                reminded_annotate = false;
                 progress = Progress::default();
                 last_tool_sig.clear();
                 repeat_count = 0;
@@ -942,6 +962,7 @@ impl AgentHarness {
                     needs_visual_verify = old.verify;
                     verify_passes = old.passes;
                     round = old.round.saturating_sub(1);
+                    task_created_at = old.created_at;
                     log("Resuming task", &input.text);
                     let mut window_note = String::new();
                     if let Some(win) = old.window {
@@ -2534,7 +2555,7 @@ impl AgentHarness {
                         &input.text,
                         input.is_final,
                         snap,
-                        steps_taken,
+                        recent_actions.len(),
                     ) {
                         Err(why) => {
                             self.traces.push_event(
@@ -2585,7 +2606,7 @@ impl AgentHarness {
                             } else {
                                 let dom_compact = crate::reflex_guard::build_reflex_dom(snap, &input.text, 16);
                                 let mut first = tokio::time::timeout(
-                                    Duration::from_millis(900),
+                                    Duration::from_millis(1200),
                                     self.local_reflex.infer(&input.text, input.is_final, &recent_actions, &dom_compact),
                                 )
                                 .await;
@@ -2836,15 +2857,15 @@ impl AgentHarness {
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
             // Adaptive Effort Escalation in Ultra-Fast mode:
-            // Keep instant zero-think Off on clean initial turns (1-2), then automatically step
-            // up to Low on retries, errors, stuck repeats, or deep multi-step turns (3+) so
-            // lightweight models (e.g. gpt-6-luna) stay accurate without session restarts!
+            // Keep instant zero-think Off on clean initial turns, then automatically step up
+            // to Low on retries, errors, stuck repeats, or genuine multi-action tasks (2+ executed
+            // tools) — NEVER on partial speech updates before any tool runs!
             let adaptive_effort_bump = cfg.ultra_fast_mode
                 && cfg.reasoning_effort == buadive_core::ReasoningEffort::None
                 && (!recovery_note.is_empty()
                     || repeat_count > 0
                     || parse_failures > 0
-                    || round >= 3);
+                    || recent_actions.len() >= 2);
             let turn_effort = if adaptive_effort_bump {
                 self.traces.push_event(
                     &run_id,
@@ -2853,8 +2874,8 @@ impl AgentHarness {
                         TraceEventKind::LocalDecision,
                         "Adaptive effort → Low",
                         format!(
-                            "Ultra-Fast stepped up Off → Low for step {} (recovery={}, repeats={}) to preserve accuracy.",
-                            round,
+                            "Ultra-Fast stepped up Off → Low (actions={}, recovery={}, repeats={}) to preserve accuracy.",
+                            recent_actions.len(),
                             !recovery_note.is_empty(),
                             repeat_count
                         ),
@@ -3767,6 +3788,31 @@ impl AgentHarness {
                         recovery_note = format!(
                             "Invalid placeholder summary '{}'. You MUST execute the remaining tool actions for goal \"{}\" (e.g. snippet, switch_tab, click, type_text) and only return a real verified summary once ALL parts of the goal are finished.",
                             summary.trim(),
+                            input.text
+                        );
+                        continue;
+                    }
+                    // Reject unverified "Highlighted ..." claims when the user asked to highlight/annotate
+                    // and `annotate_screen` was NOT actually executed in this task!
+                    let did_annotate = recent_actions.iter().any(|a| {
+                        a.starts_with("annotate_screen") || a.starts_with("highlight")
+                    });
+                    if !did_annotate
+                        && !reminded_annotate
+                        && crate::plan_guard::goal_is_highlight_only(&input.text)
+                    {
+                        reminded_annotate = true;
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::StatusUpdate,
+                                "Rejected unexecuted highlight claim",
+                                format!("Summary claimed '{}' without calling annotate_screen.", summary.trim()),
+                            ),
+                        );
+                        recovery_note = format!(
+                            "[VERIFY]: You have NOT called `annotate_screen` yet for \"{}\"! NEVER claim to have highlighted something without drawing it. Call `annotate_screen` on the matching UIA `id` (or take a `screenshot` first if not in UIA) right now.",
                             input.text
                         );
                         continue;

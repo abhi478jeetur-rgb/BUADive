@@ -493,6 +493,37 @@ pub fn guess_first_press(task: &str, snap: &UiSnapshot) -> Option<FirstPressPref
     })
 }
 
+/// True when the user asked ONLY to highlight/annotate/point out an element without clicking/opening it.
+pub fn goal_is_highlight_only(goal: &str) -> bool {
+    let low = goal.trim().to_ascii_lowercase().replace('’', "'");
+    let wants_highlight = [
+        "highlight",
+        "annotate",
+        "point out",
+        "point to",
+        "show me where",
+        "circle the",
+    ]
+    .iter()
+    .any(|p| low.contains(p));
+    if !wants_highlight {
+        return false;
+    }
+    ![
+        "click ",
+        "press ",
+        "open ",
+        "go to ",
+        "search ",
+        "type ",
+        "select ",
+        "star it",
+        "unstar",
+    ]
+    .iter()
+    .any(|v| low.contains(v))
+}
+
 /// Blocks accidental `click` tool calls when the user asked ONLY to highlight/show/point out
 /// an element, explicitly said `"not click"` / `"don't click"`, or asked to highlight a social
 /// counter (e.g. GitHub `"highlight how many stars it has"`) and the model tries to click the
@@ -522,6 +553,11 @@ pub fn blocks_click_for_highlight_goal(
         );
     }
 
+    if goal_is_highlight_only(goal) {
+        return Some(
+            "[BLOCKED CLICK ON HIGHLIGHT GOAL]: The user asked ONLY to highlight/show this item — NEVER click it! Call `annotate_screen` (or `screenshot(resolution=\"480p\")` first if the count/text isn't in UIA) instead.".into(),
+        );
+    }
     let wants_highlight = [
         "highlight",
         "annotate",
@@ -534,25 +570,6 @@ pub fn blocks_click_for_highlight_goal(
     .any(|p| low.contains(p));
     if !wants_highlight {
         return None;
-    }
-
-    let has_explicit_action_verb = [
-        "click ",
-        "press ",
-        "open ",
-        "go to ",
-        "search ",
-        "type ",
-        "select ",
-        "star it",
-        "unstar",
-    ]
-    .iter()
-    .any(|v| low.contains(v));
-    if !has_explicit_action_verb {
-        return Some(
-            "[BLOCKED CLICK ON HIGHLIGHT GOAL]: The user asked ONLY to highlight/show this item — NEVER click it! Call `annotate_screen` (or `screenshot(resolution=\"480p\")` first if the count/text isn't in UIA) instead.".into(),
-        );
     }
 
     // Even in a compound goal like "open my recent repo and highlight how many stars it has",

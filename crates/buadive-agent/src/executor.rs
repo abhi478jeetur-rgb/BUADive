@@ -518,9 +518,7 @@ impl ToolExecutor {
                     // 2. Check open non-self desktop windows (e.g. Paint, Blender, File Explorer, T3 Code)
                     let wins = self.uia.list_windows().await.unwrap_or_default();
                     let matched_win = wins.iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&target_low)
-                                || w.process_name.to_ascii_lowercase().contains(&target_low))
+                        !buadive_uia::is_self_window(w) && window_matches_query(w, &target_low)
                     });
                     if let Some(win) = matched_win {
                         manage_window_hwnd(win.hwnd, WindowAction::Focus)?;
@@ -806,9 +804,7 @@ impl ToolExecutor {
                     best_browser_window(wins)
                 } else {
                     wins.into_iter().find(|w| {
-                        !buadive_uia::is_self_window(w)
-                            && (w.title.to_ascii_lowercase().contains(&title_q)
-                                || w.process_name.to_ascii_lowercase().contains(&title_q))
+                        !buadive_uia::is_self_window(w) && window_matches_query(w, &title_q)
                     })
                 };
 
@@ -827,6 +823,41 @@ impl ToolExecutor {
                         "close" => WindowAction::Close,
                         _ => WindowAction::Focus,
                     };
+                    // Guard against accidentally closing an entire multi-tab browser window on an
+                    // ambiguous ASR typo (e.g. "close main" misheard from "close paint" matching
+                    // Dia's "Main: ..." title!). Require an explicit browser name when >1 tab is open.
+                    if matches!(action, WindowAction::Close)
+                        && buadive_uia::is_browser_process(&target.process_name)
+                        && !title_q.is_empty()
+                    {
+                        let proc_stem = target
+                            .process_name
+                            .trim_end_matches(".exe")
+                            .to_ascii_lowercase();
+                        let explicit_browser = is_generic_browser
+                            || [
+                                "dia", "chrome", "edge", "firefox", "brave", "opera", "vivaldi",
+                                "arc", "browser", "window",
+                            ]
+                            .iter()
+                            .any(|b| title_q.contains(b))
+                            || (!proc_stem.is_empty() && title_q.contains(&proc_stem));
+                        if !explicit_browser {
+                            let tab_count = self
+                                .uia
+                                .list_browser_tabs(target.hwnd)
+                                .await
+                                .map(|t| t.len())
+                                .unwrap_or(0);
+                            if tab_count > 1 {
+                                return Err(anyhow!(
+                                    "Blocked closing multi-tab browser '{}' ({tab_count} open tabs) on ambiguous query '{}'. Name the browser explicitly or close a specific tab/app instead.",
+                                    target.title,
+                                    title_q
+                                ));
+                            }
+                        }
+                    }
                     cue((!target.is_minimized && !target.rect.is_empty()).then(|| target.rect.center()),
                         action_label(tool), false)?;
                     manage_window_hwnd(target.hwnd, action)?;
@@ -946,9 +977,42 @@ impl ToolExecutor {
                                 live_center = center;
                             }
                             buadive_uia::TargetVerification::StaleTarget { reason } => {
-                                return Err(anyhow!(
-                                    "stale_target: {reason}; refresh controls before clicking"
-                                ));
+                                // Chromium/Dia popup menus (e.g. YouTube "Switch account") often
+                                // rebuild transient UIA element handles on minor ticks while the
+                                // exact control is still visible in the same window. Attempt one
+                                // fast live exact-(role,name) re-resolution before failing!
+                                let mut rescued = None;
+                                if !linux_independent && !node.name.trim().is_empty() {
+                                    if let Ok(fresh) = self.uia.snapshot_foreground(80).await {
+                                        let same_win = last_snap.map_or(true, |s| {
+                                            s.window.hwnd == fresh.window.hwnd
+                                                || s.window.process_name.eq_ignore_ascii_case(&fresh.window.process_name)
+                                        });
+                                        if same_win {
+                                            let matches: Vec<&buadive_uia::UiNode> = fresh
+                                                .nodes
+                                                .iter()
+                                                .filter(|n| {
+                                                    n.is_enabled
+                                                        && n.role == node.role
+                                                        && n.name.eq_ignore_ascii_case(&node.name)
+                                                        && !n.is_protected
+                                                        && !n.rect.is_empty()
+                                                })
+                                                .collect();
+                                            if matches.len() == 1 {
+                                                rescued = Some(matches[0].center());
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(center) = rescued {
+                                    live_center = center;
+                                } else {
+                                    return Err(anyhow!(
+                                        "stale_target: {reason}; refresh controls before clicking"
+                                    ));
+                                }
                             }
                             buadive_uia::TargetVerification::ProtectedField { name } => {
                                 return Err(anyhow!(
@@ -2920,6 +2984,43 @@ fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
         i64::from(w.rect.width()) * i64::from(w.rect.height())))
 }
 
+/// Matches a window query against a live `WindowInfo`, handling both plain titles/process names
+/// AND the `"Title (process)"` format printed in the compact DOM's `OPEN:` list
+/// (e.g. `"Untitled - Paint (mspaint)"`, `"Remote Desktop Connection (mstsc)"`).
+fn window_matches_query(w: &WindowInfo, query_low: &str) -> bool {
+    let q = query_low.trim();
+    if q.is_empty() {
+        return false;
+    }
+    let title = w.title.to_ascii_lowercase();
+    let proc = w.process_name.to_ascii_lowercase();
+    let proc_stem = proc.trim_end_matches(".exe");
+    if title.contains(q) || proc.contains(q) {
+        return true;
+    }
+    if !proc_stem.is_empty() {
+        let formatted = format!("{title} ({proc_stem})");
+        if formatted.contains(q) {
+            return true;
+        }
+    }
+    if let Some(open) = q.rfind('(') {
+        if q.ends_with(')') {
+            let base = q[..open].trim();
+            let paren = q[open + 1..q.len() - 1].trim().trim_end_matches(".exe");
+            let base_ok = !base.is_empty() && (title.contains(base) || proc.contains(base));
+            let paren_ok = paren.is_empty() || proc.contains(paren) || proc_stem == paren;
+            if base_ok && paren_ok {
+                return true;
+            }
+            if base.is_empty() && !paren.is_empty() && (proc.contains(paren) || proc_stem == paren) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn is_chromium_or_browser(process_name: &str) -> bool {
     let p = process_name.to_ascii_lowercase();
     if cfg!(target_os = "linux") && buadive_uia::is_browser_process(&p) {
@@ -4454,6 +4555,28 @@ fn browser_focus_filters_drag_helpers_and_process_substrings() {
     assert!(best_browser_window(vec![other, helper.clone()]).is_none());
     main.is_minimized = true;
     assert_eq!(best_browser_window(vec![helper, main]).unwrap().hwnd, 1);
+}
+
+#[test]
+fn window_matches_query_handles_open_list_process_suffixes() {
+    let paint = WindowInfo {
+        hwnd: 10,
+        title: "Untitled - Paint".into(),
+        process_name: "mspaint.exe".into(),
+        ..Default::default()
+    };
+    let rdp = WindowInfo {
+        hwnd: 11,
+        title: "Remote Desktop Connection".into(),
+        process_name: "mstsc.exe".into(),
+        ..Default::default()
+    };
+    assert!(window_matches_query(&paint, "untitled - paint (mspaint)"));
+    assert!(window_matches_query(&paint, "paint (mspaint.exe)"));
+    assert!(window_matches_query(&paint, "paint"));
+    assert!(!window_matches_query(&paint, "untitled - paint (chrome)"));
+    assert!(window_matches_query(&rdp, "remote desktop connection (mstsc)"));
+    assert!(window_matches_query(&rdp, "mstsc"));
 }
 
 #[test]
