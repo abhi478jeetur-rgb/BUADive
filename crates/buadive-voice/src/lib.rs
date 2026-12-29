@@ -11,6 +11,7 @@ pub mod silero;
 pub mod speaker;
 pub mod speech_out;
 pub mod steerer;
+pub mod tinyasr_backend;
 pub mod vad;
 
 pub use capture::{list_input_devices, probe_microphone, VoiceEngine, VoiceUiState};

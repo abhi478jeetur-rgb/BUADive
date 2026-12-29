@@ -408,7 +408,8 @@ fn join_clauses(left: &str, right: &str) -> String {
 /// Safe Rust wrapper around native `transcribe.dll` for local streaming ASR
 /// (Moonshine Medium Streaming, Nemotron 3.5 Streaming, Parakeet, etc.).
 pub struct TranscribeEngine {
-    _lib: Library,
+    _lib: Option<Library>,
+    tinyasr: Option<crate::tinyasr_backend::TinyAsrBackend>,
     session: *mut c_void,
     version: String,
     model_family: SttModelFamily,
@@ -438,9 +439,17 @@ unsafe impl Send for TranscribeEngine {}
 
 impl TranscribeEngine {
     pub fn load_for_voice(cfg: &buadive_core::VoiceConfig) -> Result<Self> {
+        let model_path = Path::new(&cfg.stt_model_path);
+        if model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tzf"))
+        {
+            return Self::load_tinyasr(model_path, Path::new(&cfg.vad_model_path), cfg.n_threads);
+        }
         let mut engine = Self::load(
             Path::new(&cfg.transcribe_dll_path),
-            Path::new(&cfg.stt_model_path),
+            model_path,
             cfg.n_threads,
             cfg.use_vulkan,
         )?;
@@ -448,7 +457,61 @@ impl TranscribeEngine {
         Ok(engine)
     }
 
+    pub fn load_tinyasr(asr_path: &Path, vad_path: &Path, n_threads: i32) -> Result<Self> {
+        let backend = crate::tinyasr_backend::TinyAsrBackend::load(asr_path, vad_path, n_threads)?;
+        let version = backend.version();
+        let model_label = backend.model_label().to_string();
+        unsafe extern "C" fn noop_status(_: c_int) -> *const c_char { c"".as_ptr() }
+        unsafe extern "C" fn noop_run_init(_: *mut TranscribeRunParams) {}
+        unsafe extern "C" fn noop_stream_init(_: *mut TranscribeStreamParams) {}
+        unsafe extern "C" fn noop_update_init(_: *mut TranscribeStreamUpdate) {}
+        unsafe extern "C" fn noop_text_init(_: *mut TranscribeStreamText) {}
+        unsafe extern "C" fn noop_close(_: *mut c_void) {}
+        unsafe extern "C" fn noop_begin(_: *mut c_void, _: *const TranscribeRunParams, _: *const TranscribeStreamParams) -> c_int { 0 }
+        unsafe extern "C" fn noop_feed(_: *mut c_void, _: *const f32, _: c_int, _: *mut TranscribeStreamUpdate) -> c_int { 0 }
+        unsafe extern "C" fn noop_fin(_: *mut c_void, _: *mut TranscribeStreamUpdate) -> c_int { 0 }
+        unsafe extern "C" fn noop_get(_: *mut c_void, _: *mut TranscribeStreamText) -> c_int { 0 }
+        unsafe extern "C" fn noop_reset(_: *mut c_void) {}
+        Ok(Self {
+            _lib: None,
+            tinyasr: Some(backend),
+            session: std::ptr::null_mut(),
+            version,
+            model_family: SttModelFamily::Generic,
+            cohere_vietnamese: false,
+            model_label,
+            fn_status_string: noop_status,
+            fn_run_params_init: noop_run_init,
+            fn_stream_params_init: noop_stream_init,
+            fn_stream_update_init: noop_update_init,
+            fn_stream_text_init: noop_text_init,
+            fn_moonshine_ext_init: None,
+            fn_parakeet_ext_init: None,
+            fn_close: noop_close,
+            fn_run: None,
+            fn_full_text: None,
+            fn_stream_begin: noop_begin,
+            fn_stream_feed: noop_feed,
+            fn_stream_finalize: noop_fin,
+            fn_stream_get_text: noop_get,
+            fn_stream_reset: noop_reset,
+            stream_active: false,
+            moonshine_window: MoonshineWindowedStream::default(),
+        })
+    }
+
     pub fn load(dll_path: &Path, model_path: &Path, n_threads: i32, use_vulkan: bool) -> Result<Self> {
+        if model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("tzf"))
+        {
+            let vad_guess = model_path
+                .parent()
+                .map(|p| p.join("silero_vad.onnx"))
+                .unwrap_or_else(|| Path::new("silero_vad.onnx").to_path_buf());
+            return Self::load_tinyasr(model_path, &vad_guess, n_threads);
+        }
         if !dll_path.is_file() {
             return Err(anyhow!("Speech library not found at {}", dll_path.display()));
         }
@@ -556,7 +619,8 @@ impl TranscribeEngine {
             let (model_family, model_label) = detect_model_family_and_label(model_path);
 
             Ok(Self {
-                _lib: lib,
+                _lib: Some(lib),
+                tinyasr: None,
                 session,
                 version,
                 model_family,
@@ -594,6 +658,9 @@ impl TranscribeEngine {
     /// Fuzzy name matching only knows which English words to leave alone, so it could turn an
     /// Indonesian word into a similar app name.
     pub fn allows_fuzzy_names(&self) -> bool {
+        if self.tinyasr.is_some() {
+            return false;
+        }
         !matches!(self.model_family, SttModelFamily::Qwen3Asr | SttModelFamily::WhisperUrdu)
     }
 
@@ -640,6 +707,11 @@ impl TranscribeEngine {
     }
 
     pub fn begin_stream(&mut self) -> Result<()> {
+        if let Some(ref mut ta) = self.tinyasr {
+            ta.begin_stream();
+            self.stream_active = true;
+            return Ok(());
+        }
         if self.stream_active {
             self.reset();
         }
@@ -721,6 +793,11 @@ impl TranscribeEngine {
     /// For Moonshine Streaming, runs bounded sliding-window `transcribe_run()` (~2–7x real-time on CPU)
     /// and skips empty post-commit silence so no hallucinations ever appear.
     pub fn feed_voiced(&mut self, samples_16k: &[f32], voiced: bool) -> Result<String> {
+        if let Some(ref mut ta) = self.tinyasr {
+            let text = ta.feed_voiced(samples_16k, voiced)?;
+            self.stream_active = true;
+            return Ok(text);
+        }
         if !self.stream_active {
             self.begin_stream()?;
         }
@@ -822,6 +899,10 @@ impl TranscribeEngine {
     }
 
     pub fn finalize(&mut self) -> Result<String> {
+        if let Some(ref mut ta) = self.tinyasr {
+            self.stream_active = false;
+            return ta.finalize();
+        }
         if !self.stream_active {
             return Ok(String::new());
         }
@@ -853,6 +934,11 @@ impl TranscribeEngine {
     }
 
     pub fn reset(&mut self) {
+        if let Some(ref mut ta) = self.tinyasr {
+            ta.reset();
+            self.stream_active = false;
+            return;
+        }
         if self.stream_active {
             if self.uses_windowed_run() {
                 self.moonshine_window.reset();
@@ -866,6 +952,9 @@ impl TranscribeEngine {
     }
 
     pub fn current_text(&self) -> Result<String> {
+        if let Some(ref ta) = self.tinyasr {
+            return Ok(ta.current_text());
+        }
         if self.uses_windowed_run() {
             return Ok(self.moonshine_window.combined_text());
         }

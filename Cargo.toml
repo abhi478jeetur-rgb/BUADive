@@ -33,6 +33,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 libloading = "0.8"
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
 cpal = "0.15"
+tinyasr = { git = "https://github.com/abhi478jeetur-rgb/tinyasr.git", default-features = false, features = ["std"] }
 tiny-skia = "0.11"
 keyframe = "1.1"
 fontdue = "0.9"
